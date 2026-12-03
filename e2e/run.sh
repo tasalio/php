@@ -5,7 +5,6 @@
 set -euo pipefail
 FRAMEWORK=$1
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SPEC=${SPEC_DIR:-$ROOT/../spec}
 INGEST_PORT=${INGEST_PORT:-4318}
 APP_PORT=${APP_PORT:-8765}
 export TASALIO_KEY=tsl_sk_e2e
@@ -13,7 +12,8 @@ export TASALIO_HOST=http://127.0.0.1:$INGEST_PORT
 export E2E_DOWNSTREAM=http://127.0.0.1:$INGEST_PORT/downstream
 export E2E_HEARTBEAT=0123456789abcdef0123456789abcdef
 
-node "$SPEC/mock-ingest/server.mjs" "$INGEST_PORT" > /dev/null &
+# A copy of the spec's mock-ingest/server.mjs; CI checks it still matches.
+node "$ROOT/e2e/mock-ingest.mjs" "$INGEST_PORT" > /dev/null &
 PIDS=$!
 trap 'kill $PIDS 2>/dev/null || true' EXIT
 

@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: PHP ${{ matrix.php }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3', '8.4', '8.5']
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: curl, zlib
+          coverage: none
+      - run: composer update --no-interaction --no-progress --prefer-dist
+      - name: Unit tests and spec fixtures
+        run: vendor/bin/phpunit
+
+  analyse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          coverage: none
+      - run: composer update --no-interaction --no-progress --prefer-dist
+      - run: vendor/bin/phpstan analyse --memory-limit=1G --no-progress
+      - run: vendor/bin/php-cs-fixer fix --dry-run --diff
+
+  spec:
+    # tasalio/spec is private: the check needs a SPEC_TOKEN secret that can read it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        id: spec
+        continue-on-error: true
+        with:
+          repository: tasalio/spec
+          path: .spec
+          token: ${{ secrets.SPEC_TOKEN || github.token }}
+      - name: Say why the rest is skipped
+        if: steps.spec.outcome != 'success'
+        run: echo "::warning::Could not check out tasalio/spec; add a SPEC_TOKEN secret that can read it."
+      - name: Vendored spec is current
+        if: steps.spec.outcome == 'success'
+        run: .spec/bin/sync --check .
+      - name: The e2e mock ingest is the spec's
+        if: steps.spec.outcome == 'success'
+        run: diff .spec/mock-ingest/server.mjs e2e/mock-ingest.mjs
+
+  e2e:
+    name: ${{ matrix.framework }} ${{ matrix.version }} on PHP ${{ matrix.php }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { framework: laravel, version: '12', php: '8.2' }
+          - { framework: laravel, version: '13', php: '8.4' }
+          - { framework: symfony, version: '6.4', php: '8.2' }
+          - { framework: symfony, version: '7.4', php: '8.3' }
+          - { framework: symfony, version: '8.0', php: '8.5' }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: curl, zlib, pdo_sqlite
+          coverage: none
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: A fresh app, driven and checked against the mock ingest
+        run: e2e/run.sh ${{ matrix.framework }}
+        env:
+          LARAVEL_VERSION: ${{ matrix.version }}
+          SYMFONY_VERSION: ${{ matrix.version }}
