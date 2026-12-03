@@ -91,6 +91,8 @@ final class Client
     private bool $logging = false;
     private float $lastFlush;
     private int $pid;
+    /** @var array<string, string> the user each device was last linked to by userOf() */
+    private array $linked = [];
 
     /**
      * Never throws. With no key (and `enabled` not false) the client logs one error and is inert.
@@ -1319,7 +1321,7 @@ final class Client
         return false;
     }
 
-    /** The scope's user, else who the framework says is signed in right now. */
+    /** The scope's user, else who the framework says is signed in right now, linked to the device as identify() would. */
     private function userOf(Scope $scope): ?string
     {
         $id = $scope->userId();
@@ -1327,10 +1329,21 @@ final class Client
             return $id;
         }
         try {
-            return Ids::validUserId(($this->o->userResolver)());
+            $id = Ids::validUserId(($this->o->userResolver)());
         } catch (\Throwable) {
             return null;
         }
+        $device = $scope->deviceId();
+        if ($id !== null && $device !== null && ($this->linked[$device] ?? null) !== $id && !$this->closed && $this->o->inert === null) {
+            // ponytail: forgets every link at 1000 devices; a repeated identify costs one record, the server keeps the first link.
+            if (\count($this->linked) >= 1000) {
+                $this->linked = [];
+            }
+            $this->linked[$device] = $id;
+            $this->dispatcher->events->push('identify', ['user_id' => $id, 'device_id' => $device]);
+        }
+
+        return $id;
     }
 
     /**

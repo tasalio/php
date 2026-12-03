@@ -170,6 +170,27 @@ final class ClientTest extends TestCase
         self::assertNull($scope->sessionId());
     }
 
+    public function testAFrameworkSignInLinksTheUserToTheDeviceOnce(): void
+    {
+        $transport = new RecordingTransport();
+        $user = 42;
+        $client = $this->client($transport, ['userResolver' => static function () use (&$user): int {
+            return $user;
+        }]);
+        $client->scopeFromRequest(['headers' => ['cookie' => 'tsl_did=dev-1']]);
+        $client->track('a');
+        $client->track('b');
+        $client->scopeFromRequest(['headers' => ['baggage' => 'tasalio.device_id=dev-1']]);
+        $client->track('c');
+        $user = 7;
+        $client->track('d');
+        $client->scopeFromRequest();
+        $client->track('e');
+        $client->flush();
+
+        self::assertSame([['user_id' => '42', 'device_id' => 'dev-1'], ['user_id' => '7', 'device_id' => 'dev-1']], $transport->records('/v1/batch', 'identify'));
+    }
+
     public function testTheClientAndTheScopeTreatTheSameArgumentsTheSameWay(): void
     {
         $client = $this->client(new RecordingTransport());
