@@ -3,7 +3,15 @@
     "description": "Tasalio for PHP, Laravel and Symfony: errors, events, logs, traces and heartbeats, tied to the signed-in user.",
     "type": "library",
     "license": "MIT",
-    "keywords": ["tasalio", "analytics", "error-tracking", "logging", "tracing", "laravel", "symfony"],
+    "keywords": [
+        "tasalio",
+        "analytics",
+        "error-tracking",
+        "logging",
+        "tracing",
+        "laravel",
+        "symfony"
+    ],
     "homepage": "https://tasalio.com/docs/install/php",
     "support": {
         "issues": "https://github.com/tasalio/php/issues",
@@ -54,10 +62,15 @@
     },
     "extra": {
         "laravel": {
-            "providers": ["Tasalio\\Laravel\\TasalioServiceProvider"],
+            "providers": [
+                "Tasalio\\Laravel\\TasalioServiceProvider"
+            ],
             "aliases": {
                 "Tasalio": "Tasalio\\Laravel\\Tasalio"
             }
+        },
+        "branch-alias": {
+            "dev-main": "0.3.x-dev"
         }
     },
     "config": {
