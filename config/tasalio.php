@@ -16,7 +16,7 @@ return [
     'traces_sample_rate' => env('TASALIO_TRACES_SAMPLE_RATE', 1.0),
 
     // Hosts your outgoing HTTP calls send the trace and the visitor's identity to.
-    'trace_propagation_targets' => [],
+    'trace_propagation_targets' => array_filter(explode(',', (string) env('TASALIO_TRACE_PROPAGATION_TARGETS', ''))),
 
     // Requests to these paths are not traced. `*` matches anything.
     'ignore_paths' => ['up', 'horizon*', 'telescope*', '_debugbar*', 'pulse*', 'livewire/livewire.js'],

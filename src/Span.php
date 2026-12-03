@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Tasalio;
 
+use Tasalio\Internal\Ids;
 use Tasalio\Internal\Input;
+use Tasalio\Internal\Trace;
 
 /**
  * One timed operation in a trace. Get one from {@see Client::startSpan()} (with a callback) or
@@ -43,6 +45,12 @@ final class Span
         public readonly float $start,
         private readonly ?\Closure $onEnd = null,
     ) {
+    }
+
+    /** A span that records nothing: real ids, sent nowhere. */
+    public static function none(): self
+    {
+        return new self(Trace::fresh()->id, Ids::spanId(), null, 'span', self::INTERNAL, false, false, microtime(true));
     }
 
     public function name(): string

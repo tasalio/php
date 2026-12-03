@@ -196,8 +196,17 @@ final class TasalioServiceProvider extends ServiceProvider
         });
     }
 
+    /** Queries and calls are traced inside a request, job or command, never a worker's polling between them. */
+    private function inUnit(): bool
+    {
+        return $this->client()->scope()->root()?->isEnded() === false;
+    }
+
     private function query(QueryExecuted $query): void
     {
+        if (!$this->inUnit()) {
+            return;
+        }
         $span = $this->client()->openSpan(Sql::operation($query->sql), [
             'kind' => Span::CLIENT,
             'start' => microtime(true) - $query->time / 1000,
@@ -219,6 +228,9 @@ final class TasalioServiceProvider extends ServiceProvider
     private function traceHttp(callable $handler): callable
     {
         return function (RequestInterface $request, array $options) use ($handler): mixed {
+            if (!$this->inUnit()) {
+                return $handler($request, $options);
+            }
             $uri = $request->getUri();
             $span = $this->client()->openSpan($request->getMethod(), ['kind' => Span::CLIENT, 'attributes' => [
                 'http.request.method' => $request->getMethod(),

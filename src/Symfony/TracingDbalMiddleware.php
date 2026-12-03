@@ -58,7 +58,8 @@ final class TracingDbalMiddleware implements Middleware
             {
                 $system = \is_string($params['driver'] ?? null) ? preg_replace('/^pdo_/', '', $params['driver']) : 'other_sql';
                 $client = $this->client;
-                $open = static fn (string $sql): Span => $client->openSpan(Sql::operation($sql), ['kind' => Span::CLIENT, 'attributes' => Sql::attributes((string) $system, $sql)]);
+                // Only inside a request, message or command, never a worker's polling between them.
+                $open = static fn (string $sql): Span => $client->scope()->root()?->isEnded() === false ? $client->openSpan(Sql::operation($sql), ['kind' => Span::CLIENT, 'attributes' => Sql::attributes((string) $system, $sql)]) : Span::none();
 
                 return new class(parent::connect($params), $open) extends AbstractConnectionMiddleware {
                     /** @param \Closure(string): Span $open */

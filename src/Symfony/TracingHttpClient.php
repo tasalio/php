@@ -29,6 +29,9 @@ final class TracingHttpClient implements HttpClientInterface, ResetInterface
      */
     public function request(string $method, string $url, array $options = []): ResponseInterface
     {
+        if ($this->tasalio->scope()->root()?->isEnded() !== false) {
+            return $this->client->request($method, $url, $options);
+        }
         $span = $this->tasalio->openSpan($method, ['kind' => Span::CLIENT, 'attributes' => [
             'http.request.method' => $method,
             'url.full' => explode('?', explode('#', $url, 2)[0], 2)[0],

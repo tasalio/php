@@ -627,7 +627,7 @@ final class Client
             }
 
             return $span;
-        }) ?? self::noSpan();
+        }) ?? Span::none();
     }
 
     /**
@@ -724,7 +724,7 @@ final class Client
             }
 
             return $span;
-        }) ?? self::noSpan();
+        }) ?? Span::none();
     }
 
     /**
@@ -818,7 +818,7 @@ final class Client
             $scope->setRoot($span);
 
             return $span;
-        }) ?? self::noSpan();
+        }) ?? Span::none();
     }
 
     // Heartbeats ------------------------------------------------------------------------------------
@@ -1413,12 +1413,6 @@ final class Client
             '$runtime_version' => \PHP_VERSION,
             '$server_name' => $this->o->serverName,
         ], static fn (string $v): bool => $v !== '');
-    }
-
-    /** What a span-returning method hands back when it failed inside: real ids, recorded nowhere. */
-    private static function noSpan(): Span
-    {
-        return new Span(Trace::fresh()->id, Ids::spanId(), null, 'span', Span::INTERNAL, false, false, microtime(true));
     }
 
     private function newDispatcher(): Dispatcher
