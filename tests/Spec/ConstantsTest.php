@@ -55,15 +55,13 @@ final class ConstantsTest extends TestCase
         self::assertSame($errors['maxFingerprintParts'], Limits::MAX_FINGERPRINT_PARTS);
         self::assertSame($errors['maxFingerprintPartBytes'], Limits::MAX_FINGERPRINT_PART_BYTES);
         self::assertSame($errors['levels'], Limits::LEVELS);
-        self::assertIsArray($errors['mechanisms']);
-        self::assertSame([...$errors['mechanisms'], 'uncaught', 'framework', 'job', 'logger'], Limits::MECHANISMS);
+        self::assertSame($errors['mechanisms'], Limits::MECHANISMS);
         // PHP frames are built crash-last from getTrace(), causes thrown-first from getPrevious().
         self::assertSame('crash-last', $errors['frameOrder']);
         self::assertSame('thrown-first', $errors['exceptionOrder']);
 
         self::assertSame($reports['reasons'], Limits::REPORT_REASONS);
-        self::assertIsArray($reports['categories']);
-        self::assertSame([...$reports['categories'], 'log', 'span'], Limits::REPORT_CATEGORIES);
+        self::assertSame($reports['categories'], Limits::REPORT_CATEGORIES);
     }
 
     public function testBlockedIdsAreTheListTheSdkRefuses(): void
