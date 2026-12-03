@@ -1,0 +1,133 @@
+{
+    "Tasalio\\Client": [
+        "__construct(mixed $options = array (\n))",
+        "track(mixed $name, mixed $properties = array (\n), mixed $options = array (\n)): void",
+        "identify(mixed $userId, mixed $set = array (\n), mixed $setOnce = array (\n), mixed $options = array (\n)): void",
+        "setTraits(mixed $set = array (\n), mixed $setOnce = array (\n)): void",
+        "unsetTraits(mixed $keys): void",
+        "setUser(mixed $user): void",
+        "reset(): void",
+        "register(mixed $properties): void",
+        "unregister(mixed $key): void",
+        "captureException(mixed $error, mixed $hint = array (\n)): string",
+        "captureMessage(mixed $message, mixed $level = NULL, mixed $hint = array (\n)): string",
+        "addBreadcrumb(mixed $crumb): void",
+        "setTag(mixed $key, mixed $value): void",
+        "setTags(mixed $tags): void",
+        "setContext(mixed $name, mixed $context = NULL): void",
+        "logger(): Tasalio\\Log",
+        "log(mixed $level, mixed $message, mixed $attributes = array (\n), mixed $options = array (\n)): void",
+        "startSpan(mixed $name, mixed $work, mixed $options = array (\n)): mixed",
+        "openSpan(mixed $name, mixed $options = array (\n)): Tasalio\\Span",
+        "outgoingHeaders(mixed $url, ?Tasalio\\Span $span = NULL): array",
+        "scopeFromRequest(mixed $request = NULL): Tasalio\\Scope",
+        "startRequest(mixed $request = array (\n)): Tasalio\\Span",
+        "setRoute(mixed $route): void",
+        "endRequest(mixed $status = 200): void",
+        "carry(): array",
+        "startUnit(mixed $name, mixed $options = array (\n)): Tasalio\\Span",
+        "checkIn(mixed $token, mixed $status = 'ok', mixed $options = array (\n)): void",
+        "withHeartbeat(mixed $token, mixed $work): mixed",
+        "scope(): Tasalio\\Scope",
+        "withScope(mixed $work): mixed",
+        "enterScope(): Tasalio\\Scope",
+        "registerHandlers(): void",
+        "__destruct()",
+        "flush(mixed $timeoutMs = NULL): bool",
+        "close(mixed $timeoutMs = NULL): bool"
+    ],
+    "Tasalio\\Laravel\\Tasalio": [],
+    "Tasalio\\Laravel\\TasalioServiceProvider": [
+        "register(): void",
+        "boot(): void"
+    ],
+    "Tasalio\\Log": [
+        "__construct(Tasalio\\Client $client)",
+        "trace(mixed $message, mixed $attributes = array (\n)): void",
+        "debug(mixed $message, mixed $attributes = array (\n)): void",
+        "info(mixed $message, mixed $attributes = array (\n)): void",
+        "warn(mixed $message, mixed $attributes = array (\n)): void",
+        "warning(mixed $message, mixed $attributes = array (\n)): void",
+        "error(mixed $message, mixed $attributes = array (\n)): void",
+        "fatal(mixed $message, mixed $attributes = array (\n)): void"
+    ],
+    "Tasalio\\Monolog\\TasalioHandler": [
+        "__construct(Tasalio\\Client $client, mixed $level = 'debug', bool $bubble = true)",
+        "handle(Monolog\\LogRecord|array $record): bool"
+    ],
+    "Tasalio\\OpenTelemetry\\IdentityLogRecordProcessor": [
+        "__construct(Tasalio\\Client $client)",
+        "onEmit(OpenTelemetry\\SDK\\Logs\\ReadWriteLogRecord $record, ?OpenTelemetry\\Context\\ContextInterface $context = NULL): void",
+        "forceFlush(?OpenTelemetry\\SDK\\Common\\Future\\CancellationInterface $cancellation = NULL): bool",
+        "shutdown(?OpenTelemetry\\SDK\\Common\\Future\\CancellationInterface $cancellation = NULL): bool"
+    ],
+    "Tasalio\\OpenTelemetry\\IdentitySpanProcessor": [
+        "__construct(Tasalio\\Client $client)",
+        "onStart(OpenTelemetry\\SDK\\Trace\\ReadWriteSpanInterface $span, OpenTelemetry\\Context\\ContextInterface $parentContext): void",
+        "onEnding(OpenTelemetry\\SDK\\Trace\\ReadWriteSpanInterface $span): void",
+        "onEnd(OpenTelemetry\\SDK\\Trace\\ReadableSpanInterface $span): void",
+        "forceFlush(?OpenTelemetry\\SDK\\Common\\Future\\CancellationInterface $cancellation = NULL): bool",
+        "shutdown(?OpenTelemetry\\SDK\\Common\\Future\\CancellationInterface $cancellation = NULL): bool"
+    ],
+    "Tasalio\\Scope": [
+        "userId(): ?string",
+        "deviceId(): ?string",
+        "sessionId(): ?string",
+        "root(): ?Tasalio\\Span",
+        "route(): ?string",
+        "tags(): array",
+        "context(): array",
+        "properties(): array",
+        "request(): ?array",
+        "breadcrumbs(): array",
+        "setTag(mixed $key, mixed $value): void",
+        "setTags(mixed $tags): void",
+        "setContext(mixed $name, mixed $context = NULL): void",
+        "setRequest(mixed $request): void",
+        "register(mixed $properties): void",
+        "unregister(mixed $key): void"
+    ],
+    "Tasalio\\Span": [
+        "const INTERNAL",
+        "const SERVER",
+        "const CLIENT",
+        "const PRODUCER",
+        "const CONSUMER",
+        "static none(): Tasalio\\Span",
+        "name(): string",
+        "setName(mixed $name): Tasalio\\Span",
+        "setAttribute(mixed $key, mixed $value): Tasalio\\Span",
+        "setAttributes(mixed $attributes): Tasalio\\Span",
+        "attributes(): array",
+        "setError(mixed $message = ''): Tasalio\\Span",
+        "isError(): bool",
+        "errorMessage(): string",
+        "isEnded(): bool",
+        "endTime(): ?float",
+        "end(mixed $at = NULL): void",
+        "traceparent(): string"
+    ],
+    "Tasalio\\Symfony\\TasalioBundle": [
+        "configure(Symfony\\Component\\Config\\Definition\\Configurator\\DefinitionConfigurator $definition): void",
+        "prependExtension(Symfony\\Component\\DependencyInjection\\Loader\\Configurator\\ContainerConfigurator $container, Symfony\\Component\\DependencyInjection\\ContainerBuilder $builder): void",
+        "loadExtension(array $config, Symfony\\Component\\DependencyInjection\\Loader\\Configurator\\ContainerConfigurator $container, Symfony\\Component\\DependencyInjection\\ContainerBuilder $builder): void",
+        "static client(array $options, ?Symfony\\Component\\Security\\Core\\Authentication\\Token\\Storage\\TokenStorageInterface $tokens = NULL): Tasalio\\Client"
+    ],
+    "Tasalio\\Transport\\CurlTransport": [
+        "__construct(?string $proxy = NULL, ?string $caBundle = NULL)",
+        "send(string $url, array $headers, string $body, int $timeoutMs): Tasalio\\Transport\\Response"
+    ],
+    "Tasalio\\Transport\\Response": [
+        "__construct(int $status, array $headers = array (\n), string $body = '')",
+        "static none(): Tasalio\\Transport\\Response",
+        "header(string $name): ?string"
+    ],
+    "Tasalio\\Transport\\Transport": [
+        "send(string $url, array $headers, string $body, int $timeoutMs): Tasalio\\Transport\\Response"
+    ],
+    "Tasalio\\Version": [
+        "const VERSION",
+        "const SPEC",
+        "const LIB"
+    ]
+}
