@@ -20,7 +20,7 @@ final class Options
     /** Where the release is found when none is given, in order (spec section 23). */
     private const RELEASE_ENV = [
         'TASALIO_RELEASE', 'VERCEL_GIT_COMMIT_SHA', 'CF_PAGES_COMMIT_SHA', 'RENDER_GIT_COMMIT', 'RAILWAY_GIT_COMMIT_SHA',
-        'FLY_IMAGE_REF', 'HEROKU_SLUG_COMMIT', 'GITHUB_SHA', 'CI_COMMIT_SHA', 'FORGE_DEPLOY_COMMIT', 'VAPOR_COMMIT_HASH',
+        'HEROKU_SLUG_COMMIT', 'GITHUB_PR_HEAD_SHA', 'GITHUB_SHA', 'CI_COMMIT_SHA', 'FORGE_DEPLOY_COMMIT', 'VAPOR_COMMIT_HASH',
         'LARAVEL_CLOUD_DEPLOY_UUID', 'SOURCE_VERSION', 'GIT_COMMIT', 'AWS_LAMBDA_FUNCTION_VERSION',
     ];
 
@@ -231,7 +231,7 @@ final class Options
 
         $release = $text('release');
         foreach (self::RELEASE_ENV as $name) {
-            $release = $release !== '' ? $release : $read($name);
+            $release = $release !== '' ? $release : ($name === 'GITHUB_PR_HEAD_SHA' ? self::pullRequestHead($read) : $read($name));
         }
 
         $transport = $options['transport'] ?? null;
@@ -397,6 +397,22 @@ final class Options
     }
 
     /** The Composer project the SDK is installed in, or the working directory. */
+    /**
+     * On a GitHub Actions pull request, `GITHUB_SHA` is a merge commit nobody deployed.
+     *
+     * @param callable(string): string $read
+     */
+    private static function pullRequestHead(callable $read): string
+    {
+        if (!str_starts_with($read('GITHUB_EVENT_NAME'), 'pull_request') || !is_file($read('GITHUB_EVENT_PATH'))) {
+            return '';
+        }
+        $event = json_decode((string) @file_get_contents($read('GITHUB_EVENT_PATH')), true);
+        $sha = \is_array($event) && \is_array($event['pull_request'] ?? null) && \is_array($event['pull_request']['head'] ?? null) ? ($event['pull_request']['head']['sha'] ?? '') : '';
+
+        return \is_string($sha) ? $sha : '';
+    }
+
     private static function projectRoot(): string
     {
         try {
