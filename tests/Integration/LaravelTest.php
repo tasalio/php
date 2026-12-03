@@ -236,6 +236,9 @@ final class LaravelTest extends TestCase
         $request = Request::create($uri);
         $response = $kernel->handle($request);
         $kernel->terminate($request, $response);
+        if ($response->getStatusCode() === 500 && !str_starts_with($uri, '/checkout')) {
+            self::fail((string) $response->getContent());
+        }
 
         return $response->getStatusCode();
     }

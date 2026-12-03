@@ -42,6 +42,9 @@ final class FaultsTest extends TestCase
     #[DataProvider('faults')]
     public function testTheAppIsUnchangedWhateverIngestDoes(string $fault): void
     {
+        if ($fault === 'slow' || $fault === 'stall') {
+            self::stallsTheServer();
+        }
         $client = new Client(['key' => 'tsl_sk_fault', 'host' => $this->host($fault), 'autoFlush' => false, 'shutdownTimeoutMs' => 1000, 'requestTimeoutMs' => 800, 'logger' => static function (): void {}]);
 
         $started = microtime(true);
@@ -64,6 +67,7 @@ final class FaultsTest extends TestCase
 
     public function testAHeartbeatDoesNotWaitOnAHostThatDidNotAnswer(): void
     {
+        self::stallsTheServer();
         $client = new Client(['key' => 'tsl_sk_fault', 'host' => $this->host('slow'), 'autoFlush' => false, 'requestTimeoutMs' => 600, 'logger' => static function (): void {}]);
 
         $started = microtime(true);

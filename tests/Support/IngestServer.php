@@ -66,6 +66,14 @@ trait IngestServer
         }
     }
 
+    /** php -S on Windows answers one request at a time, so one left stalling holds up the tests after it. */
+    private static function stallsTheServer(): void
+    {
+        if (\PHP_OS_FAMILY === 'Windows') {
+            self::markTestSkipped('php -S on Windows serves one request at a time');
+        }
+    }
+
     protected function setUp(): void
     {
         file_put_contents(self::$log, '');

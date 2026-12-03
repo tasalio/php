@@ -28,7 +28,8 @@ final class RestrictedHostTest extends TestCase
 
     public function testSourceOutsideOpenBasedirCostsTheFrameItsContextAndNothingElse(): void
     {
-        $allowed = implode(\PATH_SEPARATOR, [\dirname(__DIR__, 2), (string) realpath(sys_get_temp_dir())]);
+        // The folder tempnam() really writes to: on Windows the temp path can be an 8.3 short name.
+        $allowed = implode(\PATH_SEPARATOR, [\dirname(__DIR__, 2), \dirname((string) tempnam(sys_get_temp_dir(), 'tasalio-'))]);
         [$code, $output, $paths] = $this->runScript('open-basedir', ['open_basedir='.$allowed]);
 
         self::assertSame("flushed\n", $output);

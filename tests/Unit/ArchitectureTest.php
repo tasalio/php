@@ -55,7 +55,7 @@ final class ArchitectureTest extends TestCase
             file_put_contents(self::SNAPSHOT, $json);
         }
 
-        self::assertSame((string) @file_get_contents(self::SNAPSHOT), $json, 'the public API changed; if on purpose, update tests/api.json');
+        self::assertSame(str_replace("\r\n", "\n", (string) @file_get_contents(self::SNAPSHOT)), $json, 'the public API changed; if on purpose, update tests/api.json');
     }
 
     /**

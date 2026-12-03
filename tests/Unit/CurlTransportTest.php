@@ -57,6 +57,7 @@ final class CurlTransportTest extends TestCase
 
     public function testAStalledBodyIsNoAnswerOnceTheDeadlinePasses(): void
     {
+        self::stallsTheServer();
         $started = microtime(true);
         $response = (new CurlTransport())->send(self::url('stall'), [], '{}', 700);
 
@@ -66,6 +67,7 @@ final class CurlTransportTest extends TestCase
 
     public function testSlowHeadersAreNoAnswerOnceTheDeadlinePasses(): void
     {
+        self::stallsTheServer();
         $started = microtime(true);
         $response = (new CurlTransport())->send(self::url('slow'), [], '{}', 700);
 
@@ -111,6 +113,7 @@ final class CurlTransportTest extends TestCase
 
     public function testCloseKeepsItsBoundWhenIngestHangs(): void
     {
+        self::stallsTheServer();
         $client = new Client(['key' => 'tsl_sk_curl', 'host' => 'http://127.0.0.1:'.self::$port.'/slow', 'autoFlush' => false, 'shutdownTimeoutMs' => 800, 'requestTimeoutMs' => 500, 'logger' => static function (): void {}]);
         $client->track('never answered');
 
