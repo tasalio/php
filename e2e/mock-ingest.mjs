@@ -34,7 +34,7 @@ function parse(raw, encoding) {
   try { return JSON.parse(text); } catch { return text; }
 }
 
-createServer(async (req, res) => {
+const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://mock');
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -56,4 +56,5 @@ createServer(async (req, res) => {
   }
   const i = script.findIndex((r) => !r.endpoint || r.endpoint === path);
   send(res, i === -1 ? defaults(path, body) : { body: {}, ...script.splice(i, 1)[0] });
-}).listen(port, () => console.log(`tasalio mock ingest on http://localhost:${port}`));
+});
+server.listen(port, () => console.log(`tasalio mock ingest on http://localhost:${server.address().port}`));

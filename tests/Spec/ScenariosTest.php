@@ -224,12 +224,8 @@ final class ScenariosTest extends TestCase
     {
         $given = \is_array($scenario['options'] ?? null) ? $scenario['options'] : [];
         $hooks = $given['hooks'] ?? null;
-        $writeKey = \array_key_exists('writeKey', $given) ? $given['writeKey'] : self::keyFor($name);
-        unset($given['hooks'], $given['writeKey']);
-        if (isset($given['shutdownTimeout'])) {
-            $given['shutdownTimeoutMs'] = $given['shutdownTimeout'];
-            unset($given['shutdownTimeout']);
-        }
+        $key = \array_key_exists('key', $given) ? $given['key'] : self::keyFor($name);
+        unset($given['hooks'], $given['key']);
 
         $options = ['transport' => $transport, 'logger' => function (string $level): void {
             $this->logged[] = $level;
@@ -237,8 +233,8 @@ final class ScenariosTest extends TestCase
         foreach ($given as $key => $value) {
             $options[(string) $key] = $value;
         }
-        if ($writeKey !== null) {
-            $options['writeKey'] = $writeKey;
+        if ($key !== null) {
+            $options['key'] = $key;
         }
         if ($hooks === 'poisonProperty') {
             // A value JSON cannot encode, added at the top level where no normaliser looks again.

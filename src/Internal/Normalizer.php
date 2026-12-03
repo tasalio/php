@@ -33,8 +33,12 @@ final class Normalizer
     /** Nested values visited in one normalize() call. An event the server accepts has far fewer. */
     private const MAX_NODES = 10_000;
 
-    /** Spec section 19, matched as a substring without case. */
-    private const SENSITIVE = '/passw|pwd|secret|token|auth|api[-_]?key|jwt|bearer|session|sid|cookie|csrf|xsrf|credential|card|cvv|ssn|iban/i';
+    /** Spec section 19: each entry matches as a run of whole words of the key. */
+    private const SENSITIVE = [
+        'password', 'passwd', 'pwd', 'secret', 'token', 'auth', 'authorization', 'api key', 'apikey', 'private key', 'jwt', 'bearer',
+        'session', 'session id', 'sessionid', 'sid', 'cookie', 'set cookie', 'csrf', 'xsrf', 'credential', 'credentials', 'card number',
+        'cvv', 'ssn', 'iban',
+    ];
 
     /**
      * @param list<string> $redactedKeys     extra key fragments to redact, on top of the built-in set
@@ -230,17 +234,27 @@ final class Normalizer
      */
     public static function isSensitiveKey(string $key, array $extra = []): bool
     {
-        if (preg_match(self::SENSITIVE, $key) === 1) {
-            return true;
-        }
-        $lower = strtolower($key);
-        foreach ($extra as $fragment) {
-            if ($fragment !== '' && str_contains($lower, strtolower($fragment))) {
+        $words = ' '.implode(' ', self::words($key)).' ';
+        foreach ([...self::SENSITIVE, ...$extra] as $entry) {
+            $run = implode(' ', self::words($entry));
+            if ($run !== '' && str_contains($words, ' '.$run.' ')) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /**
+     * `userToken`, `user_token` and `X-User-Token` are all `user token`.
+     *
+     * @return list<string>
+     */
+    private static function words(string $key): array
+    {
+        $split = preg_replace('/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/', ' ', $key) ?? $key;
+
+        return array_values(array_filter(preg_split('/[\s_.\-]+/', strtolower($split)) ?: [], static fn (string $w): bool => $w !== ''));
     }
 
     /**

@@ -195,7 +195,7 @@ final class HostileRunner
                         throw new \RuntimeException('a transport that always throws');
                     }
                 };
-            } elseif (($key === 'writeKey' || $key === 'key') && $value === null) {
+            } elseif ($key === 'key' && $value === null) {
                 unset($options['key']);
             } else {
                 $options[(string) $key] = self::materialise($value);
