@@ -72,7 +72,8 @@ final class TasalioServiceProvider extends ServiceProvider
         $this->callAfterResolving(ExceptionHandler::class, function (ExceptionHandler $handler): void {
             if ($handler instanceof Handler) {
                 $handler->reportable(function (\Throwable $error): void {
-                    $this->client()->captureException($error, ['mechanism' => $this->unit?->kind === Span::CONSUMER ? 'job' : 'framework', 'handled' => false]);
+                    $context = $this->app->make(Context::class)->all();
+                    $this->client()->captureException($error, ['mechanism' => $this->unit?->kind === Span::CONSUMER ? 'job' : 'framework', 'handled' => false, 'context' => $context === [] ? [] : ['laravel' => $context]]);
                 });
             }
         });
@@ -107,6 +108,7 @@ final class TasalioServiceProvider extends ServiceProvider
                 if ($this->unit === null && $this->app->runningInConsole() && !\in_array($name, self::LONG_RUNNING, true) && !str_starts_with($name, 'tasalio:')) {
                     $this->command = $name;
                     $this->unit = $this->client()->startUnit($name, ['kind' => Span::INTERNAL]);
+                    $this->client()->setTag('command', $name);
                 }
             });
             $events->listen(CommandFinished::class, function (CommandFinished $event): void {
@@ -184,6 +186,7 @@ final class TasalioServiceProvider extends ServiceProvider
                 'messaging.system' => 'laravel',
                 'messaging.destination.name' => $event->job->getQueue(),
             ]]);
+            $this->client()->setTags(['job' => $event->job->resolveName(), 'job.attempts' => $event->job->attempts()]);
         });
         $events->listen(JobExceptionOccurred::class, function (JobExceptionOccurred $event): void {
             // Before the unit ends: the worker reports it to the exception handler only afterwards.

@@ -20,6 +20,7 @@ use Symfony\Component\Messenger\Event\WorkerMessageFailedEvent;
 use Symfony\Component\Messenger\Event\WorkerMessageHandledEvent;
 use Symfony\Component\Messenger\Event\WorkerMessageReceivedEvent;
 use Symfony\Component\Messenger\Exception\WrappedExceptionsInterface;
+use Symfony\Component\Messenger\Stamp\RedeliveryStamp;
 use Symfony\Component\Scheduler\Event\FailureEvent;
 use Symfony\Component\Scheduler\Event\PostRunEvent;
 use Symfony\Component\Scheduler\Event\PreRunEvent;
@@ -146,6 +147,7 @@ final class TasalioSubscriber implements EventSubscriberInterface
             return;
         }
         $this->unit = $this->client->startUnit($name, ['kind' => Span::INTERNAL]);
+        $this->client->setTag('command', $name);
     }
 
     public function consoleError(ConsoleErrorEvent $event): void
@@ -177,6 +179,7 @@ final class TasalioSubscriber implements EventSubscriberInterface
             'carried' => $envelope->last(TasalioStamp::class)?->carried,
             'attributes' => ['messaging.system' => 'symfony_messenger', 'messaging.destination.name' => $event->getReceiverName()],
         ]);
+        $this->client->setTags(['job' => $envelope->getMessage()::class, 'job.attempts' => 1 + (int) $envelope->last(RedeliveryStamp::class)?->getRetryCount()]);
     }
 
     public function handled(): void
