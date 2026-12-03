@@ -56,6 +56,23 @@ final class ClientTest extends TestCase
         self::assertSame([['reason' => 'deduplicated', 'category' => 'error', 'quantity' => 1]], $report['discarded'] ?? null);
     }
 
+    public function testEveryRequestSaysWhichSdkSentItInUserAgent(): void
+    {
+        $transport = new RecordingTransport();
+        $client = $this->client($transport);
+        $client->captureMessage('boom');
+        $client->track('seen');
+        $client->log('info', 'hello');
+        $client->startSpan('work', static fn () => null);
+        $client->checkIn('nightly');
+
+        self::assertTrue($client->flush());
+        self::assertSame(['/v1/check-ins/nightly', '/v1/errors', '/v1/batch', '/v1/logs', '/v1/traces'], array_column($transport->requests, 'path'));
+        foreach ($transport->requests as $request) {
+            self::assertSame('tasalio-php/'.Version::VERSION, $request['headers']['user-agent'] ?? null);
+        }
+    }
+
     public function testEmptyObjectsStayObjectsOnTheWire(): void
     {
         $transport = new RecordingTransport();

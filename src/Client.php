@@ -849,7 +849,7 @@ final class Client
             }
             $body = Bytes::truncate(Input::text($options['body'] ?? null) ?? '', self::MAX_CHECK_IN_BODY_BYTES);
             try {
-                $response = $this->o->transport->send($url, ['Content-Type' => 'text/plain'], $body, $this->o->requestTimeoutMs);
+                $response = $this->o->transport->send($url, ['Content-Type' => 'text/plain', 'User-Agent' => Version::LIB.'/'.Version::VERSION], $body, $this->o->requestTimeoutMs);
             } catch (\Throwable) {
                 $response = Response::none();
             }

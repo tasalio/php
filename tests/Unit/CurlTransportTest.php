@@ -8,6 +8,7 @@ use PHPUnit\Framework\TestCase;
 use Tasalio\Client;
 use Tasalio\Tests\Support\IngestServer;
 use Tasalio\Transport\CurlTransport;
+use Tasalio\Version;
 
 /**
  * The cURL transport against a real HTTP server (`php -S`), for what only a socket can show: a
@@ -101,7 +102,7 @@ final class CurlTransportTest extends TestCase
         $hits = self::hits();
         self::assertCount(1, $hits);
         self::assertSame('gzip', $hits[0]['encoding']);
-        self::assertNull($hits[0]['agent']);
+        self::assertSame('tasalio-php/'.Version::VERSION, $hits[0]['agent']);
         $body = $hits[0]['body'];
         self::assertIsArray($body);
         self::assertIsArray($body['batch'] ?? null);

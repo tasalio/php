@@ -488,8 +488,7 @@ final class Dispatcher
         if ($deadline !== null) {
             $timeout = (int) max(1, min($timeout, floor(($deadline - microtime(true)) * 1000)));
         }
-        // Only these three may go to ingest (spec 15.2); the SDK names itself in the body.
-        $headers = ['Content-Type' => 'application/json', 'X-Tasalio-Key' => $this->key];
+        $headers = ['Content-Type' => 'application/json', 'X-Tasalio-Key' => $this->key, 'User-Agent' => Version::LIB.'/'.Version::VERSION];
         if ($gzip && \strlen($body) >= self::GZIP_THRESHOLD_BYTES && \function_exists('gzencode')) {
             $compressed = gzencode($body, 6);
             if (\is_string($compressed)) {
