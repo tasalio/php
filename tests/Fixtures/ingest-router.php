@@ -88,6 +88,22 @@ switch ($mode) {
         echo '{}';
         break;
 
+    case 'error':
+        http_response_code(500);
+        echo '<html>Internal Server Error</html>';
+        break;
+
+    case 'toolarge':
+        http_response_code(413);
+        echo '{"error":"payload_too_large"}';
+        break;
+
+    case 'garbage':
+        http_response_code(200);
+        header('Content-Type: application/json');
+        echo "\x00\xff{\"received\":";
+        break;
+
     default:
         http_response_code(202);
         header('Content-Type: application/json');

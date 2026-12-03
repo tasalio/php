@@ -251,6 +251,6 @@ final class LogRecord
     {
         $nanos = $time === null ? '' : ltrim($time->format('Uu').'000', '0');
 
-        return $nanos !== '' && ctype_digit($nanos) ? $nanos : null;
+        return preg_match('/^\d+$/', $nanos) === 1 ? $nanos : null;
     }
 }

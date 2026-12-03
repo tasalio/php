@@ -80,4 +80,25 @@ final class RecordingTransport implements Transport
 
         return $out;
     }
+
+    /**
+     * Every span sent to /v1/traces.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function spans(): array
+    {
+        $out = [];
+        foreach ($this->records('/v1/traces', 'resourceSpans') as $resource) {
+            foreach (\is_array($resource['scopeSpans'] ?? null) ? $resource['scopeSpans'] : [] as $scope) {
+                $spans = Wire::get($scope, 'spans');
+                foreach (\is_array($spans) ? $spans : [] as $span) {
+                    /** @var array<string, mixed> $span */
+                    $out[] = $span;
+                }
+            }
+        }
+
+        return $out;
+    }
 }

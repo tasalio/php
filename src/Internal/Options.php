@@ -25,13 +25,13 @@ final class Options
     ];
 
     private const KNOWN = [
-        'key', 'writeKey', 'host', 'enabled', 'debug', 'release', 'environment', 'service', 'errors', 'events', 'logs', 'traces',
+        'key', 'host', 'enabled', 'debug', 'release', 'environment', 'service', 'errors', 'events', 'logs', 'traces',
         'errorSampleRate', 'eventSampleRate', 'tracesSampleRate', 'flushAt', 'flushIntervalMs', 'maxQueueSize', 'requestTimeoutMs',
         'shutdownTimeoutMs', 'sendDefaultPii', 'redactedKeys', 'ignoreErrors', 'beforeSend', 'beforeTrack', 'beforeBreadcrumb',
         'beforeSendLog', 'beforeSendSpan', 'tracePropagationTargets', 'logger',
         'serverName', 'initialScope', 'gzip', 'autoFlush', 'maxBreadcrumbs', 'maxErrorsPerMinute', 'maxEventsPerMinute', 'dedupe',
         'attachStacktrace', 'projectRoot', 'contextLines', 'onError', 'transport', 'captureErrors', 'previousHandlerLevels',
-        'userResolver', 'shouldCapture',
+        'userResolver', 'shouldCapture', 'proxy', 'caBundle',
     ];
 
     /**
@@ -191,10 +191,7 @@ final class Options
         };
 
         $enabled = $bool('enabled', true, 'TASALIO_ENABLED');
-        $key = $text('key');
-        if ($key === '') {
-            $key = $text('writeKey', 'TASALIO_KEY');
-        }
+        $key = $text('key', 'TASALIO_KEY');
         $public = str_starts_with($key, 'tsl_pk_');
         if ($key !== '' && !$public && !str_starts_with($key, 'tsl_sk_')) {
             $logger->warn('the key does not look like a Tasalio key (tsl_sk_… or tsl_pk_…)');
@@ -294,7 +291,7 @@ final class Options
             onError: $closure('onError'),
             userResolver: $closure('userResolver'),
             shouldCapture: $closure('shouldCapture'),
-            transport: $transport ?? new CurlTransport(),
+            transport: $transport ?? new CurlTransport($text('proxy', 'TASALIO_PROXY') ?: null, $text('caBundle') ?: null),
             inert: $inert,
         );
 

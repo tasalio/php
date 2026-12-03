@@ -48,7 +48,7 @@ final class Backoff
     public function __construct(?callable $now = null, ?callable $random = null)
     {
         $this->now = $now ?? static fn (): float => microtime(true) * 1000;
-        $this->random = $random ?? static fn (): float => mt_rand() / (mt_getrandmax() + 1);
+        $this->random = $random ?? static fn (): float => random_int(0, (1 << 53) - 1) / (1 << 53);
     }
 
     /**

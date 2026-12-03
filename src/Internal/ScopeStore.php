@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tasalio\Internal;
 
 use Tasalio\Scope;
+use Tasalio\Span;
 
 /**
  * Where one client's current scope lives. Every client has its own, so a scope entered through one
@@ -15,15 +16,21 @@ use Tasalio\Scope;
  * a scope of its own starts from the client's root scope, never from whichever Fiber ran last.
  * Nothing is kept in a static, so nothing survives the client.
  *
+ * A unit of work started inside another (a sync job in a request, `Artisan::call` in a job) nests:
+ * the outer scope is current again once the inner unit's root span ends.
+ *
  * @internal
  */
 final class ScopeStore
 {
-    /** @var \WeakMap<object, array{entered: Scope|null, stack: list<Scope>}> keyed by Fiber */
+    /** A unit that never ends must not let the scopes it nested in pile up in a long-running worker. */
+    private const MAX_NESTED = 16;
+
+    /** @var \WeakMap<object, array{entered: Scope|null, stack: list<Scope>, outer: list<Scope>}> keyed by Fiber */
     private \WeakMap $fibers;
 
-    /** @var array{entered: Scope|null, stack: list<Scope>} */
-    private array $main = ['entered' => null, 'stack' => []];
+    /** @var array{entered: Scope|null, stack: list<Scope>, outer: list<Scope>} */
+    private array $main = ['entered' => null, 'stack' => [], 'outer' => []];
 
     public function __construct(private readonly Scope $root)
     {
@@ -64,10 +71,33 @@ final class ScopeStore
         }
     }
 
-    /** Make $scope current for the rest of the enclosing run(), or of this context when there is none. */
-    public function enter(Scope $scope): void
+    /**
+     * Make $scope current for the rest of the enclosing run(), or of this context when there is none.
+     * Nested, the scope it replaces comes back when leave() is given $scope's root span.
+     */
+    public function enter(Scope $scope, bool $nested = false): void
     {
         $state = $this->load();
+        if ($nested && \count($state['outer']) < self::MAX_NESTED) {
+            $state['outer'][] = $this->current();
+        }
+        $this->replace($state, $scope);
+    }
+
+    /** A nested unit of work whose root span ended: the scope it was started from is current again. */
+    public function leave(Span $root): void
+    {
+        $state = $this->load();
+        if ($state['outer'] !== [] && $this->current()->root() === $root) {
+            $this->replace($state, array_pop($state['outer']));
+        }
+    }
+
+    /**
+     * @param array{entered: Scope|null, stack: list<Scope>, outer: list<Scope>} $state
+     */
+    private function replace(array $state, Scope $scope): void
+    {
         if ($state['stack'] !== []) {
             $state['stack'][\count($state['stack']) - 1] = $scope;
         } else {
@@ -77,7 +107,7 @@ final class ScopeStore
     }
 
     /**
-     * @return array{entered: Scope|null, stack: list<Scope>}
+     * @return array{entered: Scope|null, stack: list<Scope>, outer: list<Scope>}
      */
     private function load(): array
     {
@@ -86,18 +116,18 @@ final class ScopeStore
             return $this->main;
         }
 
-        return $this->fibers[$fiber] ?? ['entered' => null, 'stack' => []];
+        return $this->fibers[$fiber] ?? ['entered' => null, 'stack' => [], 'outer' => []];
     }
 
     /**
-     * @param array{entered: Scope|null, stack: list<Scope>} $state
+     * @param array{entered: Scope|null, stack: list<Scope>, outer: list<Scope>} $state
      */
     private function save(array $state): void
     {
         $fiber = \Fiber::getCurrent();
         if ($fiber === null) {
             $this->main = $state;
-        } elseif ($state['entered'] === null && $state['stack'] === []) {
+        } elseif ($state['entered'] === null && $state['stack'] === [] && $state['outer'] === []) {
             unset($this->fibers[$fiber]);
         } else {
             $this->fibers[$fiber] = $state;

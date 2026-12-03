@@ -62,6 +62,8 @@ final class Client
     private const QUEUE_BYTES = 32 * 1024 * 1024;
     private const ERROR_QUEUE_BYTES = 8 * 1024 * 1024;
     private const MAX_CHECK_IN_BODY_BYTES = 10_000;
+    /** A ping holds up the task it reports on, so it waits less than a batch does. */
+    private const CHECK_IN_TIMEOUT_MS = 5000;
 
     /** Headers attached to an error without `sendDefaultPii`. Never cookies or credentials. */
     private const SAFE_HEADERS = ['user-agent', 'referer', 'accept', 'accept-language', 'content-type', 'content-length', 'host', 'x-request-id', 'x-forwarded-proto'];
@@ -91,6 +93,9 @@ final class Client
     private bool $logging = false;
     private float $lastFlush;
     private int $pid;
+    private float $pingsDownUntil = 0.0;
+    /** The next scope entered belongs to a unit started inside a running one. */
+    private bool $nesting = false;
     /** @var array<string, string> the user each device was last linked to by userOf() */
     private array $linked = [];
 
@@ -620,7 +625,7 @@ final class Client
             }
             $kind = \is_int($options['kind'] ?? null) && $options['kind'] >= 1 && $options['kind'] <= 5 ? $options['kind'] : Span::INTERNAL;
             $start = \is_float($options['start'] ?? null) || \is_int($options['start'] ?? null) ? (float) $options['start'] : microtime(true);
-            $span = new Span($trace->id, Ids::spanId(), $scope->spanId() ?? $trace->remoteParent, Bytes::truncate(Input::text($name) ?? 'span', 255), $kind, $trace->sampled, $recording, $start, $recording ? $this->finishSpan(...) : null);
+            $span = new Span($trace->id, Ids::spanId(), $scope->spanId() ?? $trace->remoteParent, Bytes::truncate(Input::text($name) ?? 'span', 255), $kind, $trace->sampled, $recording, $start, $this->spanEnded(...));
 
             foreach (Input::map($options['attributes'] ?? null) ?? [] as $key => $value) {
                 if (\is_scalar($value)) {
@@ -791,6 +796,8 @@ final class Client
     /**
      * A job, a command, a scheduled task: a fresh scope (continuing what carry() gave the job, if
      * anything) and its span, which you end. `kind` is CONSUMER for a job, INTERNAL otherwise.
+     * Started inside a running unit (a sync job in a request), it nests: once its span ends, the
+     * outer unit's scope is current again.
      *
      * @param string               $name
      * @param array<string, mixed> $options `kind`, `attributes`, and `carried`: what carry() gave the job
@@ -800,7 +807,9 @@ final class Client
         $options = Input::map($options) ?? [];
         $carried = Input::map($options['carried'] ?? null) ?? [];
         $text = static fn (string $key): ?string => Input::text($carried[$key] ?? null);
+        $this->nesting = $this->scope()->root()?->isEnded() === false;
         $scope = $this->scopeFromRequest(['headers' => ['traceparent' => $text('traceparent') ?? '']]);
+        $this->nesting = false;
 
         return $this->guarded(function () use ($name, $options, $text, $scope): Span {
             $scope->setUserId($text('user_id'));
@@ -817,7 +826,8 @@ final class Client
 
     /**
      * Report a run of a heartbeat monitor: `start`, `ok`, `fail` or an exit code (0 is success).
-     * Bounded by `requestTimeoutMs`, never throws, and a failed ping is logged.
+     * Bounded by 5 s (or a lower `requestTimeoutMs`), never throws, and a failed ping is logged.
+     * When the host gave no answer, pings in the next minute are skipped rather than waited on.
      *
      * @param string                               $token   the monitor's secret token
      * @param string|int                           $status
@@ -847,11 +857,19 @@ final class Client
             if ($runId !== null && preg_match('/^[A-Za-z0-9-]{1,36}$/', $runId) === 1) {
                 $url .= '?rid='.$runId;
             }
+            if (microtime(true) < $this->pingsDownUntil) {
+                $this->logger->warn('a heartbeat ping was skipped: the host did not answer the last one, and a scheduled task does not wait on it again for a minute');
+
+                return;
+            }
             $body = Bytes::truncate(Input::text($options['body'] ?? null) ?? '', self::MAX_CHECK_IN_BODY_BYTES);
             try {
-                $response = $this->o->transport->send($url, ['Content-Type' => 'text/plain', 'User-Agent' => Version::LIB.'/'.Version::VERSION], $body, $this->o->requestTimeoutMs);
+                $response = $this->o->transport->send($url, ['Content-Type' => 'text/plain', 'User-Agent' => Version::LIB.'/'.Version::VERSION], $body, min(self::CHECK_IN_TIMEOUT_MS, $this->o->requestTimeoutMs));
             } catch (\Throwable) {
                 $response = Response::none();
+            }
+            if ($response->status === 0) {
+                $this->pingsDownUntil = microtime(true) + 60;
             }
             if ($response->status < 200 || $response->status >= 300) {
                 $this->logger->warn('a heartbeat ping was not accepted ('.($response->status === 0 ? 'no answer' : 'HTTP '.$response->status).')');
@@ -929,7 +947,8 @@ final class Client
     {
         return $this->guarded(function (): Scope {
             $fresh = $this->root->detached();
-            $this->scopes->enter($fresh);
+            $this->scopes->enter($fresh, $this->nesting);
+            $this->nesting = false;
 
             return $fresh;
         }, $this->root);
@@ -966,6 +985,21 @@ final class Client
                 }
             }, $this->o->previousHandlerLevels, $this->logger);
         });
+    }
+
+    /**
+     * @internal what framework hooks run their own work in: a failure is logged, never thrown into the app
+     *
+     * @template T
+     *
+     * @param callable(): T $work
+     * @param T             $fallback
+     *
+     * @return T
+     */
+    public function guard(callable $work, mixed $fallback = null): mixed
+    {
+        return $this->guarded($work, $fallback);
     }
 
     // Lifecycle -------------------------------------------------------------------------------------
@@ -1130,9 +1164,20 @@ final class Client
         $this->afterCapture();
     }
 
+    private function spanEnded(Span $span): void
+    {
+        $this->guarded(function () use ($span): void {
+            if ($span->recording) {
+                $this->finishSpan($span);
+            }
+            $this->scopes->leave($span);
+        });
+    }
+
     private function finishSpan(Span $span): void
     {
         $this->guarded(function () use ($span): void {
+            $this->forked();
             if ($this->closed || $this->dispatcher->otlpStopped()) {
                 return;
             }
@@ -1229,7 +1274,7 @@ final class Client
 
             return '';
         }
-        if ($this->o->errorSampleRate < 1 && mt_rand() / mt_getrandmax() >= $this->o->errorSampleRate) {
+        if ($this->o->errorSampleRate < 1 && random_int(0, (1 << 53) - 1) / (1 << 53) >= $this->o->errorSampleRate) {
             $this->drop('sample_rate', 'error');
 
             return '';
@@ -1452,6 +1497,8 @@ final class Client
 
     private function ready(string $method): bool
     {
+        // Before anything is queued: a forked child's first capture belongs in its own queue.
+        $this->forked();
         if ($this->closed) {
             $this->logger->warn("{$method}() after close() does nothing");
 
@@ -1501,7 +1548,6 @@ final class Client
      */
     private function afterCapture(): void
     {
-        $this->forked();
         if ((\PHP_SAPI !== 'cli' && \PHP_SAPI !== 'phpdbg') || $this->scopes->current()->root()?->kind === Span::SERVER) {
             return;
         }
