@@ -6,6 +6,7 @@ use App\Message\E2eMessage;
 use Doctrine\DBAL\Connection;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Attribute\AsController;
 use Symfony\Component\Messenger\MessageBusInterface;
 use Symfony\Component\Routing\Attribute\Route;
 use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
@@ -14,6 +15,7 @@ use Symfony\Component\Security\Core\User\InMemoryUser;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 use Tasalio\Client;
 
+#[AsController]
 final class E2eController
 {
     public function __construct(private readonly TokenStorageInterface $tokens)
