@@ -690,16 +690,6 @@ final class Client
     }
 
     /**
-     * @deprecated use scopeFromRequest(), which this is
-     *
-     * @param array<string, mixed>|object|null $headers
-     */
-    public function scopeFromHeaders(mixed $headers): Scope
-    {
-        return $this->scopeFromRequest($headers);
-    }
-
-    /**
      * What framework adapters call when a request starts: a fresh scope from the request, the
      * request block for errors, and the request's `SERVER` span. End it with endRequest().
      *

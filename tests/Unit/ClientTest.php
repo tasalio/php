@@ -164,7 +164,7 @@ final class ClientTest extends TestCase
     public function testHeadersWithNoValueAreNotAnId(): void
     {
         $client = $this->client(new RecordingTransport());
-        $scope = $client->scopeFromHeaders(['X-Tasalio-Device-Id' => [], 'x-tasalio-session-id' => [null, 'later'], 'HTTP_X_TASALIO_DEVICE_ID' => ['device-1']]);
+        $scope = $client->scopeFromRequest(['X-Tasalio-Device-Id' => [], 'x-tasalio-session-id' => [null, 'later'], 'HTTP_X_TASALIO_DEVICE_ID' => ['device-1']]);
 
         self::assertSame('device-1', $scope->deviceId());
         self::assertNull($scope->sessionId());

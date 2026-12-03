@@ -183,7 +183,7 @@ final class LogsTest extends TestCase
         $client = $this->client($transport);
         foreach (['alice', 'bob'] as $user) {
             $client->withScope(static function () use ($client, $user): void {
-                $client->scopeFromHeaders(['X-Tasalio-Device-Id' => "dev-{$user}", 'X-Tasalio-Session-Id' => "ses-{$user}"]);
+                $client->scopeFromRequest(['X-Tasalio-Device-Id' => "dev-{$user}", 'X-Tasalio-Session-Id' => "ses-{$user}"]);
                 $client->setUser(['id' => $user]);
                 $client->log('info', 'inside', ['user.id' => 'someone-else']);
             });

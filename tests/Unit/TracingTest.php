@@ -94,7 +94,7 @@ final class TracingTest extends TestCase
                 $root = $tracer->spanBuilder('request')->startSpan();
                 // Authentication runs inside the request, after its root span started.
                 if ($user !== null) {
-                    $client->scopeFromHeaders(['X-Tasalio-Device-Id' => "dev-{$user}", 'X-Tasalio-Session-Id' => "ses-{$user}"]);
+                    $client->scopeFromRequest(['X-Tasalio-Device-Id' => "dev-{$user}", 'X-Tasalio-Session-Id' => "ses-{$user}"]);
                     $client->setUser(['id' => $user]);
                 }
                 $tracer->spanBuilder('query')->setParent($root->storeInContext(\OpenTelemetry\Context\Context::getRoot()))->startSpan()->end();

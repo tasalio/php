@@ -47,7 +47,7 @@ final class WorkerModeTest extends TestCase
             $client->withScope(static function () use ($client): void {
                 /** @var array<string, string> $server */
                 $server = $_SERVER;
-                $client->scopeFromHeaders($server);
+                $client->scopeFromRequest($server);
                 $client->scope()->setRequest(['method' => $server['REQUEST_METHOD'], 'url' => $server['REQUEST_URI'], 'headers' => ['user-agent' => $server['HTTP_USER_AGENT']]]);
                 if (isset($server['user'])) {
                     $client->identify($server['user']);
@@ -83,7 +83,7 @@ final class WorkerModeTest extends TestCase
 
             $server = $_SERVER;
             $client->enterScope();
-            $client->scopeFromHeaders($server);
+            $client->scopeFromRequest($server);
             if (isset($server['user'])) {
                 $client->identify($server['user']);
             }
