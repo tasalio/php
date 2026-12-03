@@ -1,6 +1,0 @@
-tasalio:
-    key: '%env(default::TASALIO_KEY)%'
-    host: '%env(TASALIO_HOST)%'
-    trace_propagation_targets: ['127.0.0.1']
-    heartbeats:
-        App\Message\E2eTask: '%env(E2E_HEARTBEAT)%'

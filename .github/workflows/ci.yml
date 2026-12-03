@@ -46,7 +46,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - if: env.HAS_SPEC_TOKEN != 'true'
-        run: echo "::warning::No SPEC_TOKEN secret, so the vendored spec and the e2e mock ingest are not compared with tasalio/spec."
+        run: echo "::warning::No SPEC_TOKEN secret, so the vendored spec is not compared with tasalio/spec."
       - if: env.HAS_SPEC_TOKEN == 'true'
         uses: actions/checkout@v5
         with:
@@ -56,34 +56,52 @@ jobs:
       - name: Vendored spec is current
         if: env.HAS_SPEC_TOKEN == 'true'
         run: .spec/bin/sync --check .
-      - name: The e2e mock ingest is the spec's
-        if: env.HAS_SPEC_TOKEN == 'true'
-        run: diff .spec/mock-ingest/server.mjs e2e/mock-ingest.mjs
 
-  e2e:
-    name: ${{ matrix.framework }} ${{ matrix.version }} on PHP ${{ matrix.php }}
+  sdk-apps-plan:
     runs-on: ubuntu-latest
+    env:
+      HAS_APP: ${{ secrets.TASALIO_CI_APP_KEY != '' }}
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - if: env.HAS_APP != 'true'
+        run: echo "::warning::No TASALIO_CI_APP_ID / TASALIO_CI_APP_KEY secrets, so the sdk-apps end-to-end apps did not run."
+      - if: env.HAS_APP == 'true'
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.TASALIO_CI_APP_ID }}
+          private-key: ${{ secrets.TASALIO_CI_APP_KEY }}
+          repositories: sdk-apps
+          permission-contents: read
+      - if: env.HAS_APP == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: tasalio/sdk-apps, token: "${{ steps.token.outputs.token }}", persist-credentials: false }
+      - id: plan
+        run: echo "matrix=$([ "$HAS_APP" = true ] && bin/plan --sdk php || echo '{"include":[]}')" >> "$GITHUB_OUTPUT"
+
+  sdk-apps:
+    needs: sdk-apps-plan
+    if: needs.sdk-apps-plan.outputs.matrix != '{"include":[]}'
+    name: ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { framework: laravel, version: '12', php: '8.2' }
-          - { framework: laravel, version: '13', php: '8.4' }
-          - { framework: symfony, version: '6.4', php: '8.2' }
-          - { framework: symfony, version: '7.4', php: '8.3' }
-          - { framework: symfony, version: '8', php: '8.5' }
+      matrix: ${{ fromJSON(needs.sdk-apps-plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: shivammathur/setup-php@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: sdk, persist-credentials: false }
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          php-version: ${{ matrix.php }}
-          extensions: curl, zlib, pdo_sqlite
-          coverage: none
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24
-      - name: A fresh app, driven and checked against the mock ingest
-        run: e2e/run.sh ${{ matrix.framework }}
-        env:
-          LARAVEL_VERSION: ${{ matrix.version }}
-          SYMFONY_VERSION: ${{ matrix.version }}
+          client-id: ${{ secrets.TASALIO_CI_APP_ID }}
+          private-key: ${{ secrets.TASALIO_CI_APP_KEY }}
+          repositories: sdk-apps
+          permission-contents: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: tasalio/sdk-apps, path: sdk-apps, token: "${{ steps.token.outputs.token }}", persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - run: sdk-apps/bin/run "$APP" --from sdk --versions min,latest
+        env: { APP: "${{ matrix.app }}" }
