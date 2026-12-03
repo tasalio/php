@@ -1,0 +1,12 @@
+{
+    "bundles": {
+        "Tasalio\\Symfony\\TasalioBundle": ["all"]
+    },
+    "copy-from-recipe": {
+        "config/": "%CONFIG_DIR%/"
+    },
+    "env": {
+        "#1": "The secret key (tsl_sk_...) sends everything; a public key (tsl_pk_...) sends errors and events",
+        "TASALIO_KEY": ""
+    }
+}
