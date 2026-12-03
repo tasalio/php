@@ -14,7 +14,11 @@ use Symfony\Contracts\Service\ResetInterface;
 use Tasalio\Client;
 use Tasalio\Span;
 
-/** Each request a span, and the trace and identity on those to `tracePropagationTargets`. */
+/**
+ * Each request a span, and the trace and identity on those to `tracePropagationTargets`.
+ *
+ * @internal wired up by the bundle or the service provider
+ */
 final class TracingHttpClient implements HttpClientInterface, ResetInterface
 {
     use AsyncDecoratorTrait;
@@ -29,17 +33,23 @@ final class TracingHttpClient implements HttpClientInterface, ResetInterface
      */
     public function request(string $method, string $url, array $options = []): ResponseInterface
     {
-        if ($this->tasalio->scope()->root()?->isEnded() !== false) {
+        $tasalio = $this->tasalio;
+        $span = $tasalio->guard(static function () use ($tasalio, $method, $url, &$options): ?Span {
+            $root = $tasalio->scope()->root();
+            $span = $root !== null && $root->recording && !$root->isEnded() ? $tasalio->openSpan($method, ['kind' => Span::CLIENT, 'attributes' => [
+                'http.request.method' => $method,
+                'url.full' => explode('?', explode('#', $url, 2)[0], 2)[0],
+                'server.address' => (string) parse_url($url, \PHP_URL_HOST),
+            ]]) : null;
+            $headers = $tasalio->outgoingHeaders($url, $span);
+            if ($headers !== []) {
+                $options['headers'] = array_replace(\is_array($options['headers'] ?? null) ? $options['headers'] : [], $headers);
+            }
+
+            return $span;
+        });
+        if ($span === null) {
             return $this->client->request($method, $url, $options);
-        }
-        $span = $this->tasalio->openSpan($method, ['kind' => Span::CLIENT, 'attributes' => [
-            'http.request.method' => $method,
-            'url.full' => explode('?', explode('#', $url, 2)[0], 2)[0],
-            'server.address' => (string) parse_url($url, \PHP_URL_HOST),
-        ]]);
-        $headers = $this->tasalio->outgoingHeaders($url, $span);
-        if ($headers !== []) {
-            $options['headers'] = array_replace(\is_array($options['headers'] ?? null) ? $options['headers'] : [], $headers);
         }
 
         return new AsyncResponse($this->client, $method, $url, $options, static function (ChunkInterface $chunk, AsyncContext $context) use ($span): \Generator {

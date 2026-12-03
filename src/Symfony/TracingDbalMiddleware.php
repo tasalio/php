@@ -16,7 +16,11 @@ use Tasalio\Client;
 use Tasalio\Internal\Sql;
 use Tasalio\Span;
 
-/** Each DBAL 4 query a span, with its text and literals masked. Registered when DBAL 4 is installed. */
+/**
+ * Each DBAL 4 query a span, with its text and literals masked. Registered when DBAL 4 is installed.
+ *
+ * @internal wired up by the bundle or the service provider
+ */
 final class TracingDbalMiddleware implements Middleware
 {
     public function __construct(private readonly Client $client)
@@ -58,8 +62,12 @@ final class TracingDbalMiddleware implements Middleware
             {
                 $system = \is_string($params['driver'] ?? null) ? preg_replace('/^pdo_/', '', $params['driver']) : 'other_sql';
                 $client = $this->client;
-                // Only inside a request, message or command, never a worker's polling between them.
-                $open = static fn (string $sql): Span => $client->scope()->root()?->isEnded() === false ? $client->openSpan(Sql::operation($sql), ['kind' => Span::CLIENT, 'attributes' => Sql::attributes((string) $system, $sql)]) : Span::none();
+                // Only inside a recorded request, message or command, never a worker's polling between them.
+                $open = static fn (string $sql): Span => $client->guard(static function () use ($client, $system, $sql): Span {
+                    $root = $client->scope()->root();
+
+                    return $root !== null && $root->recording && !$root->isEnded() ? $client->openSpan(Sql::operation($sql), ['kind' => Span::CLIENT, 'attributes' => Sql::attributes((string) $system, $sql)]) : Span::none();
+                }, Span::none());
 
                 return new class(parent::connect($params), $open) extends AbstractConnectionMiddleware {
                     /** @param \Closure(string): Span $open */

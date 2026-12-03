@@ -24,19 +24,26 @@ use Symfony\Component\Messenger\Stamp\RedeliveryStamp;
 use Symfony\Component\Scheduler\Event\FailureEvent;
 use Symfony\Component\Scheduler\Event\PostRunEvent;
 use Symfony\Component\Scheduler\Event\PreRunEvent;
+use Symfony\Contracts\Service\ResetInterface;
 use Tasalio\Client;
 use Tasalio\Span;
 
 /**
  * The units of work of a Symfony app: requests, console commands and Messenger messages, each in a
  * fresh scope with its span, and Scheduler runs reported to their heartbeat monitors.
+ *
+ * Every listener runs its work in the client's guard. `kernel.reset` (a worker between requests or
+ * messages) ends what is still open and sends it.
+ *
+ * @internal wired up by the bundle or the service provider
  */
-final class TasalioSubscriber implements EventSubscriberInterface
+final class TasalioSubscriber implements EventSubscriberInterface, ResetInterface
 {
     /** Commands that run until stopped, whose own work is traced instead. */
     private const LONG_RUNNING = ['messenger:consume', 'server:run', 'server:start', 'cache:clear', 'cache:warmup'];
 
-    private ?Span $unit = null;
+    /** @var list<Span> the units running now, innermost last */
+    private array $units = [];
 
     /** @var array<string, string> scheduler message class => the run id of its current run */
     private array $runs = [];
@@ -85,148 +92,195 @@ final class TasalioSubscriber implements EventSubscriberInterface
 
     public function request(RequestEvent $event): void
     {
-        if (!$event->isMainRequest()) {
-            return;
-        }
-        $request = $event->getRequest();
-        foreach ($this->ignorePaths as $prefix) {
-            if (str_starts_with($request->getPathInfo(), $prefix)) {
-                $this->client->enterScope();
-
+        $this->client->guard(function () use ($event): void {
+            if (!$event->isMainRequest()) {
                 return;
             }
-        }
-        $this->client->startRequest([
-            'method' => $request->getMethod(),
-            'path' => $request->getPathInfo(),
-            'url' => $request->getUri(),
-            'headers' => $request->headers->all(),
-            'host' => $request->getHost(),
-        ]);
+            $request = $event->getRequest();
+            foreach ($this->ignorePaths as $prefix) {
+                if (str_starts_with($request->getPathInfo(), $prefix)) {
+                    $this->client->enterScope();
+
+                    return;
+                }
+            }
+            $this->client->startRequest([
+                'method' => $request->getMethod(),
+                'path' => $request->getPathInfo(),
+                'url' => $request->getUri(),
+                'headers' => $request->headers->all(),
+                'host' => $request->getHost(),
+            ]);
+        });
     }
 
     /** The route template, rebuilt from the path and the matched parameters: the router is not asked again. */
     public function controller(ControllerEvent $event): void
     {
-        if (!$event->isMainRequest()) {
-            return;
-        }
-        $request = $event->getRequest();
-        if (!\is_string($request->attributes->get('_route'))) {
-            return;
-        }
-        $segments = explode('/', $request->getPathInfo());
-        $params = $request->attributes->get('_route_params');
-        foreach (\is_array($params) ? $params : [] as $name => $value) {
-            if (\is_string($name) && !str_starts_with($name, '_') && \is_scalar($value) && (string) $value !== '') {
-                $segments = array_map(static fn (string $s): string => $s === rawurlencode((string) $value) || $s === (string) $value ? '{'.$name.'}' : $s, $segments);
+        $this->client->guard(function () use ($event): void {
+            if (!$event->isMainRequest()) {
+                return;
             }
-        }
-        $this->client->setRoute(implode('/', $segments));
+            $request = $event->getRequest();
+            if (!\is_string($request->attributes->get('_route'))) {
+                return;
+            }
+            $segments = explode('/', $request->getPathInfo());
+            $params = $request->attributes->get('_route_params');
+            foreach (\is_array($params) ? $params : [] as $name => $value) {
+                if (\is_string($name) && !str_starts_with($name, '_') && \is_scalar($value) && (string) $value !== '') {
+                    $segments = array_map(static fn (string $s): string => $s === rawurlencode((string) $value) || $s === (string) $value ? '{'.$name.'}' : $s, $segments);
+                }
+            }
+            $this->client->setRoute(implode('/', $segments));
+        });
     }
 
     public function exception(ExceptionEvent $event): void
     {
-        $error = $event->getThrowable();
-        if ($error instanceof HttpExceptionInterface && $error->getStatusCode() < 500) {
-            return;
-        }
-        $this->client->captureException($error, ['mechanism' => 'framework', 'handled' => false]);
+        $this->client->guard(function () use ($event): void {
+            $error = $event->getThrowable();
+            if ($error instanceof HttpExceptionInterface && $error->getStatusCode() < 500) {
+                return;
+            }
+            $this->client->captureException($error, ['mechanism' => 'framework', 'handled' => false]);
+        });
     }
 
     public function terminate(TerminateEvent $event): void
     {
-        $this->client->endRequest($event->getResponse()->getStatusCode());
-        $this->client->flush();
+        $this->client->guard(function () use ($event): void {
+            $this->client->endRequest($event->getResponse()->getStatusCode());
+            $this->client->flush();
+        });
     }
 
     public function command(ConsoleCommandEvent $event): void
     {
-        $name = $event->getCommand()?->getName();
-        if ($name === null || $this->unit !== null || \in_array($name, self::LONG_RUNNING, true) || str_starts_with($name, 'tasalio:')) {
-            return;
-        }
-        $this->unit = $this->client->startUnit($name, ['kind' => Span::INTERNAL]);
-        $this->client->setTag('command', $name);
+        $this->client->guard(function () use ($event): void {
+            $name = $event->getCommand()?->getName();
+            if ($name === null || \in_array($name, self::LONG_RUNNING, true) || str_starts_with($name, 'tasalio:')) {
+                return;
+            }
+            $this->units[] = $this->client->startUnit($name, ['kind' => Span::INTERNAL]);
+            $this->client->setTag('command', $name);
+        });
     }
 
     public function consoleError(ConsoleErrorEvent $event): void
     {
-        $this->client->captureException($event->getError(), ['mechanism' => 'framework', 'handled' => false]);
+        $this->client->guard(function () use ($event): void {
+            $this->client->captureException($event->getError(), ['mechanism' => 'framework', 'handled' => false]);
+        });
     }
 
     public function commandEnd(ConsoleTerminateEvent $event): void
     {
-        if ($event->getExitCode() !== 0) {
-            $this->unit?->setError('exit code '.$event->getExitCode());
-        }
-        $this->endUnit();
+        $this->client->guard(function () use ($event): void {
+            if ($event->getExitCode() !== 0) {
+                $this->unit()?->setError('exit code '.$event->getExitCode());
+            }
+            $this->endUnit();
+        });
     }
 
     public function stamp(SendMessageToTransportsEvent $event): void
     {
-        $envelope = $event->getEnvelope();
-        if ($envelope->last(TasalioStamp::class) === null) {
-            $event->setEnvelope($envelope->with(new TasalioStamp($this->client->carry())));
-        }
+        $this->client->guard(function () use ($event): void {
+            $envelope = $event->getEnvelope();
+            if ($envelope->last(TasalioStamp::class) === null) {
+                $event->setEnvelope($envelope->with(new TasalioStamp($this->client->carry())));
+            }
+        });
     }
 
     public function received(WorkerMessageReceivedEvent $event): void
     {
-        $envelope = $event->getEnvelope();
-        $this->unit = $this->client->startUnit($envelope->getMessage()::class, [
-            'kind' => Span::CONSUMER,
-            'carried' => $envelope->last(TasalioStamp::class)?->carried,
-            'attributes' => ['messaging.system' => 'symfony_messenger', 'messaging.destination.name' => $event->getReceiverName()],
-        ]);
-        $this->client->setTags(['job' => $envelope->getMessage()::class, 'job.attempts' => 1 + (int) $envelope->last(RedeliveryStamp::class)?->getRetryCount()]);
+        $this->client->guard(function () use ($event): void {
+            $envelope = $event->getEnvelope();
+            $this->units[] = $this->client->startUnit($envelope->getMessage()::class, [
+                'kind' => Span::CONSUMER,
+                'carried' => $envelope->last(TasalioStamp::class)?->carried,
+                'attributes' => ['messaging.system' => 'symfony_messenger', 'messaging.destination.name' => $event->getReceiverName()],
+            ]);
+            $this->client->setTags(['job' => $envelope->getMessage()::class, 'job.attempts' => 1 + (int) $envelope->last(RedeliveryStamp::class)?->getRetryCount()]);
+        });
     }
 
     public function handled(): void
     {
-        $this->endUnit();
+        $this->client->guard(function (): void {
+            $this->endUnit();
+        });
     }
 
     public function failed(WorkerMessageFailedEvent $event): void
     {
-        $error = $event->getThrowable();
-        $errors = $error instanceof WrappedExceptionsInterface ? $error->getWrappedExceptions(null, true) : [$error];
-        foreach ($errors as $wrapped) {
-            $this->client->captureException($wrapped, ['mechanism' => 'job', 'handled' => false]);
-        }
-        $this->unit?->setError($error->getMessage());
-        $this->endUnit();
+        $this->client->guard(function () use ($event): void {
+            $error = $event->getThrowable();
+            $errors = $error instanceof WrappedExceptionsInterface ? $error->getWrappedExceptions(null, true) : [$error];
+            // A failure Messenger will retry is not the last word on the message.
+            foreach ($errors as $wrapped) {
+                $this->client->captureException($wrapped, ['mechanism' => 'job', 'handled' => $event->willRetry()]);
+            }
+            $this->unit()?->setError($error->getMessage());
+            $this->endUnit();
+        });
     }
 
     public function scheduled(PreRunEvent $event): void
     {
-        $token = $this->heartbeats[$event->getMessage()::class] ?? null;
-        if ($token !== null) {
-            $this->runs[$token] = bin2hex(random_bytes(16));
-            $this->client->checkIn($token, 'start', ['runId' => $this->runs[$token]]);
-        }
+        $this->client->guard(function () use ($event): void {
+            $token = $this->heartbeats[$event->getMessage()::class] ?? null;
+            if ($token !== null) {
+                $this->runs[$token] = bin2hex(random_bytes(16));
+                $this->client->checkIn($token, 'start', ['runId' => $this->runs[$token]]);
+            }
+        });
     }
 
     public function scheduledDone(PostRunEvent $event): void
     {
-        $token = $this->heartbeats[$event->getMessage()::class] ?? null;
-        if ($token !== null) {
-            $this->client->checkIn($token, 'ok', ['runId' => $this->runs[$token] ?? '']);
-        }
+        $this->client->guard(function () use ($event): void {
+            $token = $this->heartbeats[$event->getMessage()::class] ?? null;
+            if ($token !== null) {
+                $this->client->checkIn($token, 'ok', ['runId' => $this->runs[$token] ?? '']);
+            }
+        });
     }
 
     public function scheduledFailed(FailureEvent $event): void
     {
-        $token = $this->heartbeats[$event->getMessage()::class] ?? null;
-        if ($token !== null) {
-            $this->client->checkIn($token, 'fail', ['runId' => $this->runs[$token] ?? '', 'body' => $event->getError()->getMessage()]);
-        }
+        $this->client->guard(function () use ($event): void {
+            $token = $this->heartbeats[$event->getMessage()::class] ?? null;
+            if ($token !== null) {
+                $this->client->checkIn($token, 'fail', ['runId' => $this->runs[$token] ?? '', 'body' => $event->getError()->getMessage()]);
+            }
+        });
     }
 
+    public function reset(): void
+    {
+        $this->client->guard(function (): void {
+            while ($this->units !== []) {
+                $this->endUnit();
+            }
+            $this->runs = [];
+            $this->client->flush();
+        });
+    }
+
+    private function unit(): ?Span
+    {
+        return $this->units === [] ? null : $this->units[\count($this->units) - 1];
+    }
+
+    /** Sent once the outermost unit ends. */
     private function endUnit(): void
     {
-        $this->unit?->end();
-        $this->unit = null;
-        $this->client->flush();
+        array_pop($this->units)?->end();
+        if ($this->units === []) {
+            $this->client->flush();
+        }
     }
 }

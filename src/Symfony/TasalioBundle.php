@@ -36,6 +36,8 @@ final class TasalioBundle extends AbstractBundle
                 ->scalarNode('environment')->defaultValue('%kernel.environment%')->end()
                 ->scalarNode('release')->defaultNull()->end()
                 ->scalarNode('service')->defaultNull()->end()
+                ->scalarNode('proxy')->defaultValue('%env(default::TASALIO_PROXY)%')->info('An HTTP proxy for sending; PHP-FPM hides HTTPS_PROXY from cURL by default')->end()
+                ->scalarNode('ca_bundle')->defaultNull()->info('A PEM file of extra CAs to trust')->end()
                 ->floatNode('traces_sample_rate')->defaultValue(1.0)->end()
                 ->arrayNode('trace_propagation_targets')->scalarPrototype()->end()->end()
                 ->arrayNode('ignore_paths')->scalarPrototype()->end()->defaultValue(['/_wdt', '/_profiler'])->end()
@@ -56,7 +58,7 @@ final class TasalioBundle extends AbstractBundle
                 return;
             }
         }
-        $builder->prependExtensionConfig('monolog', ['handlers' => ['tasalio' => ['type' => 'service', 'id' => 'tasalio.monolog_handler']]]);
+        $builder->prependExtensionConfig('monolog', ['handlers' => ['tasalio' => ['type' => 'service', 'id' => 'tasalio.monolog_handler', 'channels' => ['!event']]]]);
     }
 
     /**
@@ -72,6 +74,8 @@ final class TasalioBundle extends AbstractBundle
             'environment' => $config['environment'],
             'release' => $config['release'],
             'service' => $config['service'],
+            'proxy' => $config['proxy'],
+            'caBundle' => $config['ca_bundle'],
             'tracesSampleRate' => $config['traces_sample_rate'],
             'tracePropagationTargets' => $config['trace_propagation_targets'],
             'projectRoot' => '%kernel.project_dir%',
@@ -86,7 +90,8 @@ final class TasalioBundle extends AbstractBundle
         $services->alias('tasalio', Client::class)->public();
         $services->set(TasalioSubscriber::class)
             ->args([service(Client::class), $config['ignore_paths'], $config['heartbeats']])
-            ->tag('kernel.event_subscriber');
+            ->tag('kernel.event_subscriber')
+            ->tag('kernel.reset', ['method' => 'reset']);
         $services->set('tasalio.monolog_handler', TasalioHandler::class)->args([service(Client::class), $config['log_level'] ?: 'info']);
         $services->set(TestCommand::class)
             ->args([service(Client::class)])

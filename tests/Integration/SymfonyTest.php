@@ -1,0 +1,172 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tasalio\Tests\Integration;
+
+use PHPUnit\Framework\TestCase;
+use Psr\Log\NullLogger;
+use Symfony\Bundle\FrameworkBundle\FrameworkBundle;
+use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
+use Symfony\Component\DependencyInjection\Compiler\CompilerPassInterface;
+use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
+use Symfony\Component\DependencyInjection\Reference;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Kernel;
+use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Event\WorkerMessageFailedEvent;
+use Symfony\Component\Messenger\Event\WorkerMessageReceivedEvent;
+use Symfony\Component\Messenger\Exception\HandlerFailedException;
+use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
+use Symfony\Contracts\Service\ResetInterface;
+use Tasalio\Client;
+use Tasalio\Span;
+use Tasalio\Symfony\TasalioBundle;
+use Tasalio\Symfony\TasalioSubscriber;
+use Tasalio\Tests\Support\RecordingTransport;
+use Tasalio\Tests\Support\Wire;
+
+/**
+ * The bundle in a real kernel: requests, Messenger failures, and `kernel.reset` between the
+ * requests and messages of one worker process.
+ */
+final class SymfonyTest extends TestCase
+{
+    private RecordingTransport $transport;
+    private TestKernel $kernel;
+
+    protected function setUp(): void
+    {
+        $this->transport = new RecordingTransport();
+        TestKernel::$transport = $this->transport;
+        $this->kernel = new TestKernel('dev', false);
+        $this->kernel->boot();
+    }
+
+    private function resetServices(): void
+    {
+        $resetter = $this->kernel->getContainer()->get('services_resetter');
+        self::assertInstanceOf(ResetInterface::class, $resetter);
+        $resetter->reset();
+    }
+
+    protected function tearDown(): void
+    {
+        $this->kernel->shutdown();
+        restore_exception_handler();
+    }
+
+    public function testRequestsInOneWorkerAreTracedApartAndSentAtTheirEnd(): void
+    {
+        for ($i = 1; $i <= 3; ++$i) {
+            $request = Request::create('/orders/'.$i);
+            $response = $this->kernel->handle($request);
+            self::assertSame($i === 2 ? 500 : 200, $response->getStatusCode());
+            $this->kernel->terminate($request, $response);
+            $this->resetServices();
+        }
+
+        $servers = array_values(array_filter($this->transport->spans(), static fn (array $s): bool => $s['kind'] === Span::SERVER));
+        self::assertSame(['GET /orders/{id}', 'GET /orders/{id}', 'GET /orders/{id}'], array_column($servers, 'name'));
+        self::assertCount(3, array_unique(array_column($servers, 'traceId'), \SORT_REGULAR));
+        $errors = $this->transport->records('/v1/errors', 'errors');
+        self::assertCount(1, $errors);
+        self::assertSame(['order' => '2'], $errors[0]['tags'] ?? null, 'a tag from request 1 reached request 2');
+    }
+
+    public function testAMessengerFailureThatWillBeRetriedIsHandled(): void
+    {
+        $subscriber = $this->kernel->getContainer()->get('test.subscriber');
+        self::assertInstanceOf(TasalioSubscriber::class, $subscriber);
+        $envelope = new Envelope(new \stdClass());
+        $failure = new HandlerFailedException($envelope, [new \RuntimeException('handler broke')]);
+
+        $subscriber->received(new WorkerMessageReceivedEvent($envelope, 'async'));
+        $retried = new WorkerMessageFailedEvent($envelope, 'async', $failure);
+        $retried->setForRetry();
+        $subscriber->failed($retried);
+        $subscriber->received(new WorkerMessageReceivedEvent($envelope, 'async'));
+        $subscriber->failed(new WorkerMessageFailedEvent($envelope, 'async', new HandlerFailedException($envelope, [new \RuntimeException('handler broke again')])));
+
+        $errors = $this->transport->records('/v1/errors', 'errors');
+        self::assertSame(['handler broke', 'handler broke again'], array_map(static fn (array $e): mixed => Wire::get($e, 'exceptions', 0, 'value'), $errors));
+        self::assertSame([true, false], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'handled'), $errors));
+    }
+
+    public function testResetEndsAndSendsWhatIsStillOpen(): void
+    {
+        $subscriber = $this->kernel->getContainer()->get('test.subscriber');
+        self::assertInstanceOf(TasalioSubscriber::class, $subscriber);
+        $subscriber->received(new WorkerMessageReceivedEvent(new Envelope(new \stdClass()), 'async'));
+
+        $this->resetServices();
+
+        self::assertSame([Span::CONSUMER], array_column($this->transport->spans(), 'kind'));
+    }
+}
+
+final class TestKernel extends Kernel implements CompilerPassInterface
+{
+    use MicroKernelTrait;
+
+    public static RecordingTransport $transport;
+
+    public function registerBundles(): iterable
+    {
+        return [new FrameworkBundle(), new TasalioBundle()];
+    }
+
+    public function getCacheDir(): string
+    {
+        return sys_get_temp_dir().'/tasalio-symfony-'.getmypid().'/cache';
+    }
+
+    public function getLogDir(): string
+    {
+        return sys_get_temp_dir().'/tasalio-symfony-'.getmypid().'/log';
+    }
+
+    public function order(Request $request, string $id): Response
+    {
+        $client = $this->getContainer()->get(Client::class);
+        \assert($client instanceof Client);
+        if ($id === '2') {
+            $client->setTag('order', $id);
+            throw new \RuntimeException('order failed');
+        }
+        if ($id === '1') {
+            $client->setTag('first', 'yes');
+        }
+
+        return new Response('order '.$id);
+    }
+
+    protected function configureContainer(ContainerConfigurator $container): void
+    {
+        $container->extension('framework', ['test' => true, 'http_method_override' => false, 'handle_all_throwables' => true, 'php_errors' => ['log' => false]]);
+        $container->extension('tasalio', ['key' => 'tsl_sk_symfony', 'enabled' => true, 'options' => ['autoFlush' => false]]);
+        $container->services()->set('test.transport', RecordingTransport::class)->factory([self::class, 'transport']);
+        $container->services()->alias('test.subscriber', TasalioSubscriber::class)->public();
+        $container->services()->set('logger', NullLogger::class);
+    }
+
+    public function process(ContainerBuilder $container): void
+    {
+        $client = $container->getDefinition(Client::class);
+        $options = $client->getArgument(0);
+        \assert(\is_array($options));
+        $client->replaceArgument(0, ['transport' => new Reference('test.transport')] + $options);
+    }
+
+    public static function transport(): RecordingTransport
+    {
+        return self::$transport;
+    }
+
+    protected function configureRoutes(RoutingConfigurator $routes): void
+    {
+        $routes->add('order', '/orders/{id}')->controller('kernel::order');
+    }
+}
