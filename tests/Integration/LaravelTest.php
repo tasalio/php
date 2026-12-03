@@ -1,0 +1,289 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tasalio\Tests\Integration;
+
+use Illuminate\Auth\GenericUser;
+use Illuminate\Config\Repository;
+use Illuminate\Console\Events\ScheduledTaskFailed;
+use Illuminate\Console\Events\ScheduledTaskStarting;
+use Illuminate\Console\Scheduling\CacheEventMutex;
+use Illuminate\Console\Scheduling\Event as ScheduledEvent;
+use Illuminate\Container\Container;
+use Illuminate\Contracts\Events\Dispatcher;
+use Illuminate\Contracts\Http\Kernel;
+use Illuminate\Contracts\Queue\Job;
+use Illuminate\Database\Connection;
+use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Bootstrap\HandleExceptions;
+use Illuminate\Foundation\Bootstrap\RegisterProviders;
+use Illuminate\Foundation\Configuration\Exceptions;
+use Illuminate\Http\Request;
+use Illuminate\Queue\Events\JobExceptionOccurred;
+use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Routing\Events\RouteMatched;
+use Illuminate\Routing\Route as RouteObject;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Route;
+use PHPUnit\Framework\TestCase;
+use Tasalio\Client;
+use Tasalio\Laravel\TasalioServiceProvider;
+use Tasalio\Span;
+use Tasalio\Tests\Support\RecordingTransport;
+use Tasalio\Tests\Support\Wire;
+
+/**
+ * The Laravel integration in a real application, without a server: requests through the HTTP
+ * kernel, sync jobs, queue events as a worker fires them, and every hook handed what breaks it.
+ * Several requests through one application stand in for a worker runtime such as Octane.
+ */
+final class LaravelTest extends TestCase
+{
+    private static int $sentDuringRequest = -1;
+    private RecordingTransport $transport;
+    private Application $app;
+
+    protected function setUp(): void
+    {
+        $base = sys_get_temp_dir().'/tasalio-laravel-'.getmypid();
+        foreach (['bootstrap/cache', 'storage/framework/cache', 'storage/framework/views', 'storage/logs'] as $dir) {
+            @mkdir($base.'/'.$dir, 0o777, true);
+        }
+        $this->transport = new RecordingTransport();
+        $transport = $this->transport;
+        self::$sentDuringRequest = -1;
+
+        $this->app = Application::configure($base)
+            ->withRouting(using: static function () use ($transport): void {
+                Route::get('/orders/{id}', static function (string $id) {
+                    Container::getInstance()->make(Client::class)->setTag('order', $id);
+                    if (request()->query('user') !== null) {
+                        Container::getInstance()->make(Client::class)->setUser(request()->string('user')->toString());
+                    }
+                    DB::select('select ? as id', [$id]);
+                    app()->terminating(static fn () => Container::getInstance()->make(Client::class)->track('after_response'));
+
+                    return 'order '.$id;
+                });
+                Route::get('/checkout', static function () use ($transport) {
+                    Auth::setUser(new GenericUser(['id' => '42']));
+                    dispatch_sync(new SendReceipt());
+                    try {
+                        dispatch_sync(new FailingJob(new IgnoredFailure('not reported')));
+                    } catch (IgnoredFailure) {
+                    }
+                    self::$sentDuringRequest = \count($transport->requests);
+                    throw new \RuntimeException('checkout failed');
+                });
+            })
+            ->withExceptions(static function (Exceptions $exceptions): void {
+                $exceptions->dontReport(IgnoredFailure::class);
+            })
+            ->withProviders([TasalioServiceProvider::class])
+            ->create();
+        $this->app->beforeBootstrapping(RegisterProviders::class, static function (Application $app) use ($transport): void {
+            $app->make(Repository::class)->set('tasalio', ['key' => 'tsl_sk_laravel', 'enabled' => true, 'options' => ['transport' => $transport, 'autoFlush' => false, 'logger' => static function (): void {}]]);
+            $app->make(Repository::class)->set('database.default', 'sqlite');
+            $app->make(Repository::class)->set('database.connections.sqlite.database', ':memory:');
+            $app->make(Repository::class)->set('queue.default', 'sync');
+            $app->make(Repository::class)->set('logging.default', 'null');
+        });
+        $this->app->make(Kernel::class)->bootstrap();
+    }
+
+    protected function tearDown(): void
+    {
+        $this->app->flush();
+        Container::setInstance(null);
+        HandleExceptions::flushState($this);
+    }
+
+    public function testARequestIsTracedAndSentAfterTheTerminatingCallbacks(): void
+    {
+        $response = $this->get('/orders/7');
+
+        self::assertSame(200, $response);
+        $server = $this->span(Span::SERVER);
+        self::assertSame('GET /orders/{id}', $server['name']);
+        $query = $this->span(Span::CLIENT);
+        self::assertSame($server['spanId'], $query['parentSpanId']);
+        self::assertContains('after_response', array_column($this->transport->records('/v1/batch', 'batch'), 'name'));
+    }
+
+    public function testASyncJobNestsInTheRequestAndIgnoredFailuresStayIgnored(): void
+    {
+        self::assertSame(500, $this->get('/checkout'));
+
+        $errors = $this->transport->records('/v1/errors', 'errors');
+        self::assertSame(['checkout failed'], array_map(static fn (array $e): mixed => Wire::get($e, 'exceptions', 0, 'value'), $errors));
+        self::assertSame('framework', Wire::get($errors, 0, 'mechanism', 'type'));
+        self::assertSame('42', $errors[0]['user_id'] ?? null);
+        self::assertSame('/checkout', Wire::get($errors, 0, 'context', '$route'));
+
+        $ran = array_values(array_filter($this->transport->records('/v1/batch', 'batch'), static fn (array $e): bool => $e['name'] === 'receipt_sent'));
+        self::assertSame('42', $ran[0]['user_id'] ?? null, 'the sync job carried the request user');
+        $server = $this->span(Span::SERVER);
+        foreach ($this->transport->spans() as $span) {
+            if ($span['kind'] === Span::CONSUMER) {
+                self::assertSame($server['traceId'], $span['traceId']);
+            }
+        }
+        self::assertSame(0, self::$sentDuringRequest, 'the sync job sent before the response');
+    }
+
+    public function testRequestsInOneWorkerShareNothing(): void
+    {
+        for ($i = 1; $i <= 100; ++$i) {
+            $this->get('/orders/'.$i.($i === 1 ? '?user=7' : ''));
+        }
+        $servers = array_values(array_filter($this->transport->spans(), static fn (array $s): bool => $s['kind'] === Span::SERVER));
+        self::assertCount(100, $servers);
+        self::assertCount(100, array_unique(array_column($servers, 'traceId'), \SORT_REGULAR));
+        $users = array_map(static fn (array $s): ?string => Wire::attribute($s, 'user.id'), $servers);
+        self::assertSame('7', $users[0]);
+        self::assertSame([null], array_values(array_unique(\array_slice($users, 1), \SORT_REGULAR)));
+
+        $memory = memory_get_usage();
+        for ($i = 0; $i < 1000; ++$i) {
+            $this->get('/orders/'.$i);
+            $this->transport->requests = [];
+        }
+        self::assertLessThan(1_000_000, memory_get_usage() - $memory);
+    }
+
+    public function testAWorkerJobTakesNoUserFromAnEarlierJob(): void
+    {
+        $events = $this->app->make(Dispatcher::class);
+        $client = $this->app->make(Client::class);
+
+        $this->app->instance('request', Request::create('/'));
+        $events->dispatch(new JobProcessing('redis', $this->job('A')));
+        Auth::setUser(new GenericUser(['id' => '7']));
+        $events->dispatch(new JobProcessed('redis', $this->job('A')));
+
+        $events->dispatch(new JobProcessing('redis', $this->job('B')));
+        $client->track('b_ran');
+        $events->dispatch(new JobProcessed('redis', $this->job('B')));
+
+        $ran = $this->transport->records('/v1/batch', 'batch');
+        self::assertSame('b_ran', $ran[0]['name']);
+        self::assertArrayNotHasKey('user_id', $ran[0]);
+    }
+
+    public function testJobAndScheduledTaskFailuresFollowTheHandlersRules(): void
+    {
+        $events = $this->app->make(Dispatcher::class);
+        $events->dispatch(new JobProcessing('redis', $this->job('A')));
+        $events->dispatch(new JobExceptionOccurred('redis', $this->job('A'), new IgnoredFailure('job ignored')));
+        $events->dispatch(new JobProcessing('redis', $this->job('B')));
+        $events->dispatch(new JobExceptionOccurred('redis', $this->job('B'), new \RuntimeException('job failed')));
+
+        $task = new ScheduledEvent($this->app->make(CacheEventMutex::class), 'reports:send');
+        $events->dispatch(new ScheduledTaskStarting($task));
+        $events->dispatch(new ScheduledTaskFailed($task, new IgnoredFailure('task ignored')));
+        $events->dispatch(new ScheduledTaskStarting($task));
+        $events->dispatch(new ScheduledTaskFailed($task, new \RuntimeException('task failed')));
+
+        $errors = $this->transport->records('/v1/errors', 'errors');
+        self::assertSame(['job failed', 'task failed'], array_map(static fn (array $e): mixed => Wire::get($e, 'exceptions', 0, 'value'), $errors));
+        self::assertSame(['job', 'job'], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'type'), $errors));
+    }
+
+    public function testATickBetweenRequestsGetsAFreshScope(): void
+    {
+        $client = $this->app->make(Client::class);
+        $client->startRequest();
+        $client->setTag('leftover', 'yes');
+        $this->app->make(Dispatcher::class)->dispatch('Laravel\Octane\Events\TickReceived', [new \stdClass()]);
+
+        self::assertSame([], $client->scope()->tags());
+    }
+
+    public function testNoHookThrowsIntoTheApp(): void
+    {
+        $events = $this->app->make(Dispatcher::class);
+        $connection = $this->createStub(Connection::class);
+        $connection->method('getDriverName')->willThrowException(new \LogicException('driver'));
+        $job = $this->createStub(Job::class);
+        $job->method('resolveName')->willThrowException(new \LogicException('payload'));
+        $job->method('attempts')->willThrowException(new \LogicException('attempts'));
+        $route = $this->createStub(RouteObject::class);
+        $route->method('uri')->willThrowException(new \LogicException('uri'));
+        $task = $this->createStub(ScheduledEvent::class);
+        $task->method('getSummaryForDisplay')->willThrowException(new \LogicException('summary'));
+
+        $this->app->make(Client::class)->startRequest();
+        foreach ([
+            new QueryExecuted('select 1', [], 200.0, $connection),
+            new JobProcessing('redis', $job),
+            new JobExceptionOccurred('redis', $job, new \RuntimeException('job')),
+            new JobProcessed('redis', $job),
+            new RouteMatched($route, Request::create('/')),
+            new ScheduledTaskStarting($task),
+        ] as $event) {
+            $events->dispatch($event);
+        }
+        $this->addToAssertionCount(1);
+    }
+
+    private function get(string $uri): int
+    {
+        $kernel = $this->app->make(Kernel::class);
+        $request = Request::create($uri);
+        $response = $kernel->handle($request);
+        $kernel->terminate($request, $response);
+
+        return $response->getStatusCode();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function span(int $kind): array
+    {
+        foreach ($this->transport->spans() as $span) {
+            if ($span['kind'] === $kind) {
+                return $span;
+            }
+        }
+        self::fail("no span of kind {$kind}");
+    }
+
+    private function job(string $name): Job
+    {
+        $job = $this->createStub(Job::class);
+        $job->method('resolveName')->willReturn($name);
+        $job->method('getQueue')->willReturn('default');
+        $job->method('attempts')->willReturn(1);
+
+        return $job;
+    }
+}
+
+final class IgnoredFailure extends \RuntimeException
+{
+}
+
+final class SendReceipt
+{
+    public function handle(Client $client): void
+    {
+        $client->track('receipt_sent');
+    }
+}
+
+final class FailingJob
+{
+    public function __construct(private readonly \Throwable $error)
+    {
+    }
+
+    public function handle(): void
+    {
+        throw $this->error;
+    }
+}

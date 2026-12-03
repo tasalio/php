@@ -6,7 +6,11 @@ namespace Tasalio\Laravel\Console;
 
 use Illuminate\Console\Command;
 
-/** Writes the key to `.env` and adds the `tasalio` channel to the log stack. */
+/**
+ * Writes the key to `.env` and adds the `tasalio` channel to the log stack.
+ *
+ * @internal wired up by the bundle or the service provider
+ */
 final class InstallCommand extends Command
 {
     protected $signature = 'tasalio:install {--key= : The project key, tsl_sk_…}';

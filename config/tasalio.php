@@ -13,6 +13,13 @@ return [
     'release' => env('TASALIO_RELEASE'),
     'service' => env('TASALIO_SERVICE'),
 
+    // An HTTP proxy for sending, such as http://user:pass@proxy:3128. PHP-FPM clears the process
+    // environment by default (clear_env), so HTTPS_PROXY is read here rather than by cURL.
+    'proxy' => env('TASALIO_PROXY', env('HTTPS_PROXY')),
+
+    // A PEM file of extra CAs to trust, for a corporate proxy that re-signs TLS.
+    'ca_bundle' => env('TASALIO_CA_BUNDLE'),
+
     'traces_sample_rate' => env('TASALIO_TRACES_SAMPLE_RATE', 1.0),
 
     // Hosts your outgoing HTTP calls send the trace and the visitor's identity to.

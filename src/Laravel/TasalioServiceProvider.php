@@ -12,6 +12,7 @@ use Illuminate\Console\Events\ScheduledTaskFailed;
 use Illuminate\Console\Events\ScheduledTaskFinished;
 use Illuminate\Console\Events\ScheduledTaskStarting;
 use Illuminate\Console\Scheduling\Event as ScheduledEvent;
+use Illuminate\Container\Container;
 use Illuminate\Contracts\Auth\Factory as Auth;
 use Illuminate\Contracts\Config\Repository as Config;
 use Illuminate\Contracts\Debug\ExceptionHandler;
@@ -25,6 +26,8 @@ use Illuminate\Log\Context\Repository as Context;
 use Illuminate\Queue\Events\JobExceptionOccurred;
 use Illuminate\Queue\Events\JobProcessed;
 use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\Events\Looping;
+use Illuminate\Queue\Events\WorkerStopping;
 use Illuminate\Routing\Events\RouteMatched;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\ServiceProvider;
@@ -40,22 +43,36 @@ use Tasalio\Span;
  * Discovered by Laravel on its own: errors from the exception handler, a span for each request,
  * job, command and scheduled task, queries and outgoing HTTP calls as their children, the `tasalio`
  * log channel, and the user Laravel has signed in, read when something is captured.
+ *
+ * One client per process, built in register(). Nothing here holds the application: under Octane each
+ * request runs in a copy of it, so what a hook needs from the container is looked up when it runs.
+ * Every hook runs its own work in the client's guard, so a failure there never reaches the app.
  */
 final class TasalioServiceProvider extends ServiceProvider
 {
     /** Commands that run until stopped, whose own work is traced instead. */
-    private const LONG_RUNNING = ['queue:work', 'queue:listen', 'horizon', 'horizon:work', 'octane:start', 'octane:frankenphp', 'octane:roadrunner', 'octane:swoole', 'schedule:work', 'schedule:run', 'serve', 'tinker', 'reverb:start', 'pail', 'pulse:work', 'pulse:check'];
+    private const LONG_RUNNING = [
+        'queue:work', 'queue:listen', 'queue:monitor', 'horizon', 'horizon:work', 'horizon:supervisor', 'octane:start',
+        'octane:frankenphp', 'octane:roadrunner', 'octane:swoole', 'octane:status', 'schedule:work', 'schedule:run',
+        'schedule:finish', 'serve', 'tinker', 'reverb:start', 'pail', 'pulse:work', 'pulse:check', 'inertia:start-ssr',
+        'invoke-serialized-closure',
+    ];
 
-    private ?Span $unit = null;
-    private ?string $command = null;
+    private Client $client;
+
+    /** @var list<array{span: Span, name: string}> the units running now, innermost last */
+    private array $units = [];
+
+    private bool $reporting = false;
 
     public function register(): void
     {
         $this->mergeConfigFrom(__DIR__.'/../../config/tasalio.php', 'tasalio');
-        $this->app->singleton(Client::class, fn (Application $app): Client => new Client($this->options($app)));
+        $config = $this->app->make(Config::class);
+        $this->client = new Client($this->options($config));
+        $this->app->instance(Client::class, $this->client);
         $this->app->alias(Client::class, 'tasalio');
 
-        $config = $this->app->make(Config::class);
         if (!\is_array($config->get('logging.channels.tasalio'))) {
             $config->set('logging.channels.tasalio', ['driver' => 'tasalio', 'level' => env('LOG_LEVEL', 'debug')]);
         }
@@ -67,72 +84,90 @@ final class TasalioServiceProvider extends ServiceProvider
         if ($this->app->runningInConsole()) {
             $this->commands([Console\InstallCommand::class, Console\TestCommand::class]);
         }
-        Log::extend('tasalio', fn (Application $app, array $config): Logger => new Logger('tasalio', [new TasalioHandler($app->make(Client::class), \is_string($config['level'] ?? null) ? $config['level'] : 'debug')]));
+        $client = $this->client;
+        // Not static: Laravel binds a driver's closure to its log manager.
+        Log::extend('tasalio', fn (Application $app, array $config): Logger => new Logger('tasalio', [new TasalioHandler($client, \is_string($config['level'] ?? null) ? $config['level'] : 'debug')]));
 
         $this->callAfterResolving(ExceptionHandler::class, function (ExceptionHandler $handler): void {
-            if ($handler instanceof Handler) {
-                $handler->reportable(function (\Throwable $error): void {
-                    $context = $this->app->make(Context::class)->all();
-                    $this->client()->captureException($error, ['mechanism' => $this->unit?->kind === Span::CONSUMER ? 'job' : 'framework', 'handled' => false, 'context' => $context === [] ? [] : ['laravel' => $context]]);
-                });
+            if ($this->reporting || !$handler instanceof Handler) {
+                return;
             }
+            $this->reporting = true;
+            $handler->reportable(function (\Throwable $error): void {
+                $this->client->guard(function () use ($error): void {
+                    $context = self::app()->make(Context::class)->all();
+                    $this->client->captureException($error, ['mechanism' => $this->unit()?->kind === Span::CONSUMER ? 'job' : 'framework', 'handled' => false, 'context' => $context === [] ? [] : ['laravel' => $context]]);
+                });
+            });
         });
 
         $integrations = (array) $this->app->make(Config::class)->get('tasalio.integrations', []);
         $on = static fn (string $name): bool => ($integrations[$name] ?? true) !== false;
         $events = $this->app->make(Dispatcher::class);
+        $listen = function (string $event, \Closure $hook) use ($events): void {
+            $events->listen($event, fn (object $e) => $this->client->guard(static fn () => $hook($e)));
+        };
 
-        if ($on('requests')) {
-            $kernel = $this->app->make(HttpKernel::class);
-            if (method_exists($kernel, 'prependMiddleware')) {
-                $kernel->prependMiddleware(TraceRequests::class);
-            }
-            $events->listen(RouteMatched::class, function (RouteMatched $event): void {
-                $this->client()->setRoute(TraceRequests::route($event->request, $event->route));
+        $kernel = $this->app->make(HttpKernel::class);
+        if ($on('requests') && method_exists($kernel, 'prependMiddleware')) {
+            $kernel->prependMiddleware(TraceRequests::class);
+            $listen(RouteMatched::class, function (RouteMatched $event): void {
+                $this->client->setRoute(TraceRequests::route($event->request, $event->route));
             });
         }
+        // After the response, the terminating callbacks and defer(): what they capture goes out too.
+        if (method_exists($kernel, 'whenRequestLifecycleIsLongerThan')) {
+            $kernel->whenRequestLifecycleIsLongerThan(-\INF, fn () => $this->client->flush());
+        }
+        // Octane ticks and tasks run between requests, in the same worker.
+        foreach (['TaskReceived', 'TickReceived'] as $name) {
+            $listen('Laravel\Octane\Events\\'.$name, fn () => $this->client->enterScope());
+        }
+        foreach (['TaskTerminated', 'TickTerminated', 'WorkerStopping'] as $name) {
+            $listen('Laravel\Octane\Events\\'.$name, fn () => $this->client->flush());
+        }
+
         if ($on('queue')) {
-            $this->propagateToJobs($events);
+            $this->traceJobs($listen);
         }
         if ($on('database')) {
-            $events->listen(QueryExecuted::class, function (QueryExecuted $query): void {
-                $this->query($query);
-            });
+            $listen(QueryExecuted::class, fn (QueryExecuted $query) => $this->query($query));
         }
         if ($on('http_client') && class_exists(HttpFactory::class)) {
             $this->app->make(HttpFactory::class)->globalMiddleware(fn (callable $handler): callable => $this->traceHttp($handler));
         }
         if ($on('commands')) {
-            $events->listen(CommandStarting::class, function (CommandStarting $event): void {
-                $name = $event->command;
-                if ($this->unit === null && $this->app->runningInConsole() && !\in_array($name, self::LONG_RUNNING, true) && !str_starts_with($name, 'tasalio:')) {
-                    $this->command = $name;
-                    $this->unit = $this->client()->startUnit($name, ['kind' => Span::INTERNAL]);
-                    $this->client()->setTag('command', $name);
+            $listen(CommandStarting::class, function (CommandStarting $event): void {
+                $name = (string) $event->command;
+                if ($name !== '' && !\in_array($name, self::LONG_RUNNING, true) && !str_starts_with($name, 'tasalio:') && ($this->units !== [] || $this->app->runningInConsole())) {
+                    $this->startUnit('command:'.$name, $name, Span::INTERNAL);
+                    $this->client->setTag('command', $name);
                 }
             });
-            $events->listen(CommandFinished::class, function (CommandFinished $event): void {
-                if ($event->command !== $this->command) {
-                    return;
+            $listen(CommandFinished::class, function (CommandFinished $event): void {
+                if (end($this->units) !== false && end($this->units)['name'] === 'command:'.$event->command) {
+                    if ($event->exitCode !== 0) {
+                        $this->unit()?->setError("exit code {$event->exitCode}");
+                    }
+                    $this->endUnit();
                 }
-                if ($event->exitCode !== 0) {
-                    $this->unit?->setError("exit code {$event->exitCode}");
-                }
-                $this->command = null;
-                $this->endUnit();
             });
         }
         if ($on('scheduler')) {
-            $this->monitorSchedule($events);
+            $this->monitorSchedule($listen);
         }
+    }
+
+    private static function app(): Container
+    {
+        return Container::getInstance();
     }
 
     /**
      * @return array<string, mixed>
      */
-    private function options(Application $app): array
+    private function options(Config $config): array
     {
-        $config = $app->make(Config::class);
         $get = static fn (string $key): mixed => $config->get('tasalio.'.$key);
         $enabled = $get('enabled');
         $options = [
@@ -142,75 +177,124 @@ final class TasalioServiceProvider extends ServiceProvider
             'environment' => $get('environment') ?? $config->get('app.env'),
             'release' => $get('release'),
             'service' => $get('service') ?? $config->get('app.name'),
+            'proxy' => $get('proxy'),
+            'caBundle' => $get('ca_bundle'),
             'tracesSampleRate' => is_numeric($get('traces_sample_rate')) ? (float) $get('traces_sample_rate') : 1.0,
             'tracePropagationTargets' => (array) ($get('trace_propagation_targets') ?? []),
-            'projectRoot' => $app->basePath(),
+            'projectRoot' => $this->app->basePath(),
             'captureErrors' => false,
-            'userResolver' => static function () use ($app): string|int|null {
-                if (!$app->resolved('auth')) {
-                    return null;
-                }
-                $guard = $app->make(Auth::class)->guard();
-                $id = $guard->hasUser() ? $guard->id() : null;
-
-                return \is_string($id) || \is_int($id) ? $id : null;
-            },
+            'userResolver' => fn (): string|int|null => $this->signedIn(),
         ];
 
         $extra = $get('options');
 
-        return array_replace(array_filter($options, static fn (mixed $v): bool => $v !== null), \is_array($extra) ? array_filter($extra, \is_string(...), \ARRAY_FILTER_USE_KEY) : []);
+        return array_replace(array_filter($options, static fn (mixed $v): bool => $v !== null && $v !== ''), \is_array($extra) ? array_filter($extra, \is_string(...), \ARRAY_FILTER_USE_KEY) : []);
     }
 
-    private function client(): Client
+    /**
+     * Who the request's guard has signed in. Outside a request (a job, a command, a scheduled task, a
+     * worker between jobs) the user comes only from what the work carried: a worker's guard still
+     * holds whoever an earlier job signed in.
+     */
+    private function signedIn(): string|int|null
     {
-        return $this->app->make(Client::class);
+        $app = self::app();
+        if ($this->client->scope()->root()?->kind !== Span::SERVER || !$app->resolved('auth')) {
+            return null;
+        }
+        $guard = $app->make(Auth::class)->guard();
+        $id = $guard->hasUser() ? $guard->id() : null;
+
+        return \is_string($id) || \is_int($id) ? $id : null;
     }
 
+    private function unit(): ?Span
+    {
+        $last = end($this->units);
+
+        return $last === false ? null : $last['span'];
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    private function startUnit(string $name, string $spanName, int $kind, array $options = []): void
+    {
+        $this->units[] = ['name' => $name, 'span' => $this->client->startUnit($spanName, ['kind' => $kind] + $options)];
+    }
+
+    /** Sent once the outermost unit ends: a sync job inside a request leaves sending to the request. */
     private function endUnit(): void
     {
-        $this->unit?->end();
-        $this->unit = null;
-        $this->client()->flush();
+        if ($this->units === []) {
+            return;
+        }
+        array_pop($this->units)['span']->end();
+        if ($this->units === [] && $this->client->scope()->root()?->isEnded() !== false) {
+            $this->client->flush();
+        }
     }
 
-    /** What a job carries rides in Laravel's Context, hidden from logs, and is read when it runs. */
-    private function propagateToJobs(Dispatcher $events): void
+    /**
+     * What a job carries rides in Laravel's Context, hidden from logs, and is read when it runs. A failed
+     * job is reported here only when the app's handler would report it (`dontReport`, `shouldReport`):
+     * the worker reports it to the handler only after the job's unit has ended.
+     *
+     * @param \Closure(string, \Closure): void $listen
+     */
+    private function traceJobs(\Closure $listen): void
     {
         $this->app->make(Context::class)->dehydrating(function (Context $context): void {
-            $context->addHidden('tasalio', $this->client()->carry());
+            $this->client->guard(fn () => $context->addHidden('tasalio', $this->client->carry()));
         });
-        $events->listen(JobProcessing::class, function (JobProcessing $event): void {
-            $carried = $this->app->make(Context::class)->getHidden('tasalio');
-            $this->unit = $this->client()->startUnit($event->job->resolveName(), ['kind' => Span::CONSUMER, 'carried' => $carried, 'attributes' => [
+        $listen(JobProcessing::class, function (JobProcessing $event): void {
+            $name = $event->job->resolveName();
+            $this->startUnit('job', $name, Span::CONSUMER, ['carried' => self::app()->make(Context::class)->getHidden('tasalio'), 'attributes' => [
                 'messaging.system' => 'laravel',
                 'messaging.destination.name' => $event->job->getQueue(),
             ]]);
-            $this->client()->setTags(['job' => $event->job->resolveName(), 'job.attempts' => $event->job->attempts()]);
+            $this->client->setTags(['job' => $name, 'job.attempts' => $event->job->attempts()]);
         });
-        $events->listen(JobExceptionOccurred::class, function (JobExceptionOccurred $event): void {
-            // Before the unit ends: the worker reports it to the exception handler only afterwards.
-            $this->client()->captureException($event->exception, ['mechanism' => 'job', 'handled' => false]);
-            $this->unit?->setError($event->exception->getMessage());
-            $this->endUnit();
+        $listen(JobExceptionOccurred::class, function (JobExceptionOccurred $event): void {
+            if ($this->reports($event->exception)) {
+                $this->client->captureException($event->exception, ['mechanism' => 'job', 'handled' => false]);
+            }
+            $this->unit()?->setError($event->exception->getMessage());
+            $this->endJob();
         });
-        $events->listen(JobProcessed::class, function (): void {
-            $this->endUnit();
-        });
+        $listen(JobProcessed::class, fn () => $this->endJob());
+        $listen(Looping::class, fn () => $this->client->flush());
+        $listen(WorkerStopping::class, fn () => $this->client->flush());
     }
 
-    /** Queries and calls are traced inside a request, job or command, never a worker's polling between them. */
-    private function inUnit(): bool
+    private function endJob(): void
     {
-        return $this->client()->scope()->root()?->isEnded() === false;
+        if (end($this->units) !== false && end($this->units)['name'] === 'job') {
+            $this->endUnit();
+        }
+    }
+
+    private function reports(\Throwable $error): bool
+    {
+        $handler = self::app()->make(ExceptionHandler::class);
+
+        return $handler->shouldReport($error);
+    }
+
+    /** Queries and calls are traced inside a request, job or command that is recorded, never a worker's polling between them. */
+    private function recording(): bool
+    {
+        $root = $this->client->scope()->root();
+
+        return $root !== null && $root->recording && !$root->isEnded();
     }
 
     private function query(QueryExecuted $query): void
     {
-        if (!$this->inUnit()) {
+        if (!$this->recording()) {
             return;
         }
-        $span = $this->client()->openSpan(Sql::operation($query->sql), [
+        $span = $this->client->openSpan(Sql::operation($query->sql), [
             'kind' => Span::CLIENT,
             'start' => microtime(true) - $query->time / 1000,
             'attributes' => Sql::attributes($query->connection->getDriverName(), $query->sql),
@@ -228,35 +312,43 @@ final class TasalioServiceProvider extends ServiceProvider
         $span->end();
     }
 
+    /** The trace headers go out on every call; a span is made only when the request is recorded. */
     private function traceHttp(callable $handler): callable
     {
         return function (RequestInterface $request, array $options) use ($handler): mixed {
-            if (!$this->inUnit()) {
-                return $handler($request, $options);
-            }
-            $uri = $request->getUri();
-            $span = $this->client()->openSpan($request->getMethod(), ['kind' => Span::CLIENT, 'attributes' => [
-                'http.request.method' => $request->getMethod(),
-                'url.full' => (string) $uri->withQuery('')->withFragment('')->withUserInfo(''),
-                'server.address' => $uri->getHost(),
-            ]]);
-            foreach ($this->client()->outgoingHeaders((string) $uri, $span) as $name => $value) {
-                $request = $request->withHeader($name, $value);
-            }
+            $client = $this->client;
+            $span = $client->guard(function () use ($client, &$request): ?Span {
+                $uri = $request->getUri();
+                $span = $this->recording() ? $client->openSpan($request->getMethod(), ['kind' => Span::CLIENT, 'attributes' => [
+                    'http.request.method' => $request->getMethod(),
+                    'url.full' => (string) $uri->withQuery('')->withFragment('')->withUserInfo(''),
+                    'server.address' => $uri->getHost(),
+                ]]) : null;
+                foreach ($client->outgoingHeaders((string) $uri, $span) as $name => $value) {
+                    $request = $request->withHeader($name, $value);
+                }
+
+                return $span;
+            });
 
             $promise = $handler($request, $options);
+            if ($span === null) {
+                return $promise;
+            }
             if (!$promise instanceof PromiseInterface) {
                 $span->end();
 
                 return $promise;
             }
 
-            return $promise->then(static function (ResponseInterface $response) use ($span): ResponseInterface {
-                $span->setAttribute('http.response.status_code', $response->getStatusCode());
-                if ($response->getStatusCode() >= 500) {
-                    $span->setError('HTTP '.$response->getStatusCode());
-                }
-                $span->end();
+            return $promise->then(static function (ResponseInterface $response) use ($span, $client): ResponseInterface {
+                $client->guard(static function () use ($span, $response): void {
+                    $span->setAttribute('http.response.status_code', $response->getStatusCode());
+                    if ($response->getStatusCode() >= 500) {
+                        $span->setError('HTTP '.$response->getStatusCode());
+                    }
+                    $span->end();
+                });
 
                 return $response;
             }, static function (mixed $reason) use ($span): mixed {
@@ -271,10 +363,12 @@ final class TasalioServiceProvider extends ServiceProvider
     /**
      * Scheduled tasks are units of their own, and `->tasalioMonitor($token)` on a task reports each
      * run to that heartbeat monitor.
+     *
+     * @param \Closure(string, \Closure): void $listen
      */
-    private function monitorSchedule(Dispatcher $events): void
+    private function monitorSchedule(\Closure $listen): void
     {
-        $client = fn (): Client => $this->client();
+        $client = $this->client;
         ScheduledEvent::macro('tasalioMonitor', function (string $token) use ($client): ScheduledEvent {
             /** @var ScheduledEvent $this */
             $run = '';
@@ -282,28 +376,37 @@ final class TasalioServiceProvider extends ServiceProvider
             return $this
                 ->before(static function () use ($client, $token, &$run): void {
                     $run = bin2hex(random_bytes(16));
-                    $client()->checkIn($token, 'start', ['runId' => $run]);
+                    $client->checkIn($token, 'start', ['runId' => $run]);
                 })
                 ->onSuccess(static function () use ($client, $token, &$run): void {
-                    $client()->checkIn($token, 'ok', ['runId' => $run]);
+                    $client->checkIn($token, 'ok', ['runId' => $run]);
                 })
                 ->onFailure(static function () use ($client, $token, &$run): void {
-                    $client()->checkIn($token, 'fail', ['runId' => $run]);
+                    $client->checkIn($token, 'fail', ['runId' => $run]);
                 });
         });
-        $events->listen(ScheduledTaskStarting::class, function (ScheduledTaskStarting $event): void {
-            $this->unit = $this->client()->startUnit($event->task->description ?: $event->task->getSummaryForDisplay(), ['kind' => Span::INTERNAL]);
+        $listen(ScheduledTaskStarting::class, function (ScheduledTaskStarting $event): void {
+            $this->startUnit('task', $event->task->description ?: $event->task->getSummaryForDisplay(), Span::INTERNAL);
         });
-        $events->listen(ScheduledTaskFinished::class, function (ScheduledTaskFinished $event): void {
+        $listen(ScheduledTaskFinished::class, function (ScheduledTaskFinished $event): void {
             if (($event->task->exitCode ?? 0) !== 0) {
-                $this->unit?->setError('exit code '.$event->task->exitCode);
+                $this->unit()?->setError('exit code '.$event->task->exitCode);
             }
-            $this->endUnit();
+            $this->endTask();
         });
-        $events->listen(ScheduledTaskFailed::class, function (ScheduledTaskFailed $event): void {
-            $this->client()->captureException($event->exception, ['mechanism' => 'job', 'handled' => false]);
-            $this->unit?->setError($event->exception->getMessage());
-            $this->endUnit();
+        $listen(ScheduledTaskFailed::class, function (ScheduledTaskFailed $event): void {
+            if ($this->reports($event->exception)) {
+                $this->client->captureException($event->exception, ['mechanism' => 'job', 'handled' => false]);
+            }
+            $this->unit()?->setError($event->exception->getMessage());
+            $this->endTask();
         });
+    }
+
+    private function endTask(): void
+    {
+        if (end($this->units) !== false && end($this->units)['name'] === 'task') {
+            $this->endUnit();
+        }
     }
 }

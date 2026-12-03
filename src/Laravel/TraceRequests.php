@@ -10,8 +10,9 @@ use Symfony\Component\HttpFoundation\Response;
 use Tasalio\Client;
 
 /**
- * The request's scope and span, from its first middleware to after the response has been sent:
- * what was captured goes out in `terminate`, once the visitor has their page.
+ * The request's scope and span, from its first middleware to after the response has been sent.
+ *
+ * @internal wired up by the bundle or the service provider
  */
 final class TraceRequests
 {
@@ -21,8 +22,13 @@ final class TraceRequests
 
     public function handle(Request $request, \Closure $next): mixed
     {
-        $ignored = array_filter((array) config('tasalio.ignore_paths', []), \is_string(...));
-        if ($ignored === [] || !$request->is(...$ignored)) {
+        $this->client->guard(function () use ($request): void {
+            $ignored = array_filter((array) config('tasalio.ignore_paths', []), \is_string(...));
+            if ($ignored !== [] && $request->is(...$ignored)) {
+                $this->client->enterScope();
+
+                return;
+            }
             $this->client->startRequest([
                 'method' => $request->getMethod(),
                 'path' => '/'.ltrim($request->path(), '/'),
@@ -30,18 +36,15 @@ final class TraceRequests
                 'headers' => $request->headers->all(),
                 'host' => $request->getHost(),
             ]);
-        } else {
-            $this->client->enterScope();
-        }
+        });
 
         return $next($request);
     }
 
-    /** Laravel makes a new instance for this: the client knows whether a request was started. */
+    /** The request span ends here; what was captured is sent once the terminating callbacks have run too. */
     public function terminate(Request $request, Response $response): void
     {
         $this->client->endRequest($response->getStatusCode());
-        $this->client->flush();
     }
 
     /** `/users/{id}`, or a Livewire update named by its component and method. */
