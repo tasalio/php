@@ -28,7 +28,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: curl, zlib, pcntl, posix
+          extensions: curl, zlib, fileinfo, mbstring${{ matrix.os == 'ubuntu-latest' && ', pcntl, posix' || '' }}
           coverage: none
       - run: composer update --no-interaction --no-progress --prefer-dist ${{ matrix.deps == 'lowest' && '--prefer-lowest' || '' }}
       - name: Unit tests, spec fixtures and framework integration tests

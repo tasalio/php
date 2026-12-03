@@ -42,8 +42,10 @@ final class ArchitectureTest extends TestCase
                 if ($method->getDeclaringClass()->getName() !== $class->getName() || str_contains((string) $method->getDocComment(), '@internal')) {
                     continue;
                 }
-                $params = array_map(static fn (\ReflectionParameter $p): string => trim(($p->getType() ?? 'mixed').' $'.$p->getName().($p->isOptional() && $p->isDefaultValueAvailable() ? ' = '.var_export($p->getDefaultValue(), true) : '')), $method->getParameters());
-                $members[] = ($method->isStatic() ? 'static ' : '').$method->getName().'('.implode(', ', $params).')'.($method->hasReturnType() ? ': '.$method->getReturnType() : '');
+                // PHP 8.5 names `self` as the class; older versions keep `self`.
+                $type = static fn (?\ReflectionType $t): string => (string) preg_replace('/\bself\b/', $class->getName(), (string) ($t ?? 'mixed'));
+                $params = array_map(static fn (\ReflectionParameter $p): string => $type($p->getType()).' $'.$p->getName().($p->isDefaultValueAvailable() ? ' = '.json_encode($p->getDefaultValue(), \JSON_THROW_ON_ERROR) : ''), $method->getParameters());
+                $members[] = ($method->isStatic() ? 'static ' : '').$method->getName().'('.implode(', ', $params).')'.($method->hasReturnType() ? ': '.$type($method->getReturnType()) : '');
             }
             $api[$class->getName()] = $members;
         }
