@@ -2,19 +2,28 @@
 
 ## 0.3.0 (unreleased)
 
-First release as Tasalio, implementing SDK spec 1.0.0.
+Implements SDK spec 1.0.0.
 
 ### Behaviour
 
-- One key for every endpoint: `key` (or `TASALIO_KEY`). The secret key sends logs and spans too; a public key sends errors and events, and warns once. `writeKey` is still read; `otlpKey` and `TASALIO_OTLP_KEY` are gone.
+- One key for every endpoint: `key` (or `TASALIO_KEY`). The secret key sends logs and spans too; a public key sends errors and events, and warns once.
 - Traces: request, job, command and scheduled task spans sent as OTLP to `/v1/traces`, `startSpan()`, `openSpan()`, sampling by `tracesSampleRate`, at most 1000 spans a trace. Every unit of work has a trace id, even with tracing off, and its errors and logs carry it.
 - Identity comes from `baggage` (`tasalio.device_id`, `tasalio.session_id`) and the `tsl_did` and `tsl_ses` cookies; outgoing requests to `tracePropagationTargets` carry `traceparent` and `baggage`.
 - Heartbeats: `checkIn()` and `withHeartbeat()`.
 - Logs: `logger()`, lowercase `severityText`, `user.id`, `device.id` and `session.id` attributes; an error-level line with an exception is also reported as an error with mechanism `logger`, once.
 - Nothing is sent during a web request: after the response instead (terminate, or shutdown after `fastcgi_finish_request()`).
 - `$route` and `$spec` go with events and errors; an exception's `context()` goes with its error.
-- Events whose names start with `$` are refused. `page()` is removed.
-- Redacted values read `[Filtered]`. No `User-Agent` header is sent.
+- Events whose names start with `$` are refused.
+- Redacted values read `[Filtered]`. Requests send `User-Agent: tasalio-php/<version>`.
+
+- Sending: HTTP/1.1, 2 s to connect within `requestTimeoutMs`, a kept connection the server closed retried once on a new one, `proxy` (`TASALIO_PROXY`) and `caBundle` options, the Windows certificate store when PHP has no CA bundle, and connections kept across PHP-FPM requests on PHP 8.5.
+- Heartbeat pings wait 5 s at most, and are skipped for a minute after one got no answer.
+- A forked child sends on its own connection, from its first capture.
+- A unit of work started inside another (a sync job in a request, `Artisan::call` in a job) nests, and the outer one gets its scope back.
+- Laravel: one client per process, built in `register()`; the user comes from the auth guard only during a request; failed jobs and scheduled tasks follow the handler's `dontReport`; sending happens after the terminating callbacks and `defer()`; Octane tasks and ticks get a fresh scope; queue workers send between jobs and when stopping.
+- Symfony: `kernel.reset` ends and sends what is still open; a Messenger failure that will be retried is `handled`; the Monolog handler skips the `event` channel.
+- Queries and HTTP calls are not made into spans when the request is not sampled.
+- Every framework hook runs in the client's guard: a failure there is logged, never thrown into the app.
 
 ### Added
 

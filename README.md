@@ -135,6 +135,31 @@ Nothing is sent while a web request runs: what was captured goes out after the r
 
 Sign-out: call `$tasalio->reset()` so the next events are not the previous user's. Each request and job already starts with a fresh scope.
 
+Consent belongs to the browser SDK, which never sets its cookies without it. On the server, `enabled: false` or `events: false` turns sending off.
+
+## Worker runtimes, FPM and serverless
+
+- **Octane (Swoole, RoadRunner, FrankenPHP), FrankenPHP worker mode, Symfony Runtime workers, Messenger and queue workers**: the Laravel and Symfony integrations start a fresh scope for every request, job, message, task and tick, send what each captured once it ends, and never read a user from an earlier one. A sync job or `Artisan::call` inside a request nests: the request carries on with its own scope after it.
+- **Plain PHP in a worker loop**: per request, `$span = $tasalio->startRequest(['method' => …, 'path' => …, 'headers' => getallheaders()])`, then `$tasalio->endRequest($status)` and `$tasalio->flush()` after the response is out.
+- **PHP-FPM** sends after `fastcgi_finish_request()`, so the visitor never waits. FPM's `clear_env = yes` (the default) hides the process environment, `HTTPS_PROXY` and the release variables included: set them in `.env`, the framework config or the pool's `env[…]` lines.
+- **Forks** (`pcntl_fork`, Laravel's fork concurrency driver): the child starts with an empty queue and its own connection; the parent keeps what it held.
+- **Lambda, Bref, Vapor**: Laravel and Symfony send at the end of each invocation. A plain handler calls `$tasalio->flush()` before it returns; it is bounded by `shutdownTimeoutMs`.
+- **Behind a proxy or a corporate CA**: `TASALIO_PROXY` (Laravel also reads `HTTPS_PROXY` from `.env`) and `caBundle`. PHP on Windows has no CA bundle of its own; the SDK uses the Windows certificate store.
+
+If ingest is down, slow, failing or answering garbage, your app's responses are unchanged: captures never wait on the network, sending happens after the response and is bounded, a host that did not answer is not asked again for a while, and heartbeat pings stop waiting on it for a minute.
+
+## Overhead
+
+Measured with `php tests/Benchmark/bench.php` (PHP 8.5, sending to a stub that answers at once):
+
+| | |
+| --- | --- |
+| Per request: an event, a log line and six spans, sent after the response | 141 µs |
+| Memory held with 1,000 events, 1,000 log lines and 1,000 spans queued (the cap) | 1.9 MB |
+| CPU to encode, gzip and hand over those 3,000 records | 8 ms |
+
+Queries and HTTP calls are not turned into spans when the request is not sampled.
+
 ## Options
 
 | Option | Env | Default |
@@ -150,14 +175,30 @@ Sign-out: call `$tasalio->reset()` so the next events are not the previous user'
 | `tracesSampleRate` | `TASALIO_TRACES_SAMPLE_RATE` | `1.0` |
 | `tracePropagationTargets` | | none: outgoing requests carry no headers |
 | `flushAt`, `flushIntervalMs`, `maxQueueSize` | | `100`, `5000`, `1000` |
-| `requestTimeoutMs`, `shutdownTimeoutMs` | | `10000`, `2000` |
+| `requestTimeoutMs`, `shutdownTimeoutMs` | | `10000`, `2000`; connecting gets 2 s at most, a heartbeat ping 5 s |
+| `proxy` | `TASALIO_PROXY` | none: cURL reads `https_proxy` from the process |
+| `caBundle` | | none: the system's CAs (on Windows, its certificate store) |
 | `sendDefaultPii` | | `false` |
 | `redactedKeys`, `ignoreErrors` | | none |
 | `beforeSend`, `beforeTrack`, `beforeBreadcrumb`, `beforeSendLog`, `beforeSendSpan` | | none |
 | `userResolver` | | set by the Laravel and Symfony integrations |
 | `debug`, `logger` | `TASALIO_DEBUG` | off; a PSR-3 logger or a callable |
+| `initialScope` | | tags, context and an identity for the process scope |
+| `captureErrors`, `previousHandlerLevels` | | `false`; `registerHandlers()` on construction |
+| `shouldCapture`, `onError` | | none: a filter on throwables, and a callback for the SDK's own failures |
+| `maxBreadcrumbs`, `maxErrorsPerMinute`, `maxEventsPerMinute` | | `100`, `100`, `6000` |
+| `dedupe`, `attachStacktrace`, `contextLines` | | `true`, `false`, `5` |
+| `gzip`, `autoFlush`, `transport` | | `true`, `true`, cURL |
+| `serverName`, `projectRoot` | | the host name; the Composer project |
+
+`debug: true` (or `TASALIO_DEBUG=1`) logs every drop, hold, retry and response code, through `logger` when you give one. In Laravel, `config/tasalio.php` takes the same options in snake_case, and any other under `options`; in Symfony, `tasalio.yaml` does.
 
 OpenTelemetry users can add `Tasalio\OpenTelemetry\IdentitySpanProcessor` and `IdentityLogRecordProcessor` to their providers, to put the user, device and session on what they already export.
+
+## Support and stability
+
+- PHP versions still in upstream security support, from 8.2; Laravel 12 and 13; Symfony 6.4, 7.4 and 8; Monolog 2.9 and 3. CI runs the oldest and newest of each, and Windows.
+- Semantic versioning. The public API is what this README documents and `tests/api.json` lists; anything marked `@internal`, and everything in `Tasalio\Internal`, may change in any release. Until 1.0, a breaking change comes only in a minor release, and is listed in the changelog.
 
 ## For coding agents
 
