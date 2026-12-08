@@ -219,9 +219,8 @@ final class TasalioSubscriber implements EventSubscriberInterface, ResetInterfac
         $this->client->guard(function () use ($event): void {
             $error = $event->getThrowable();
             $errors = $error instanceof WrappedExceptionsInterface ? $error->getWrappedExceptions(null, true) : [$error];
-            // A failure Messenger will retry is not the last word on the message.
             foreach ($errors as $wrapped) {
-                $this->client->captureException($wrapped, ['mechanism' => 'job', 'handled' => $event->willRetry()]);
+                $this->client->captureException($wrapped, ['mechanism' => 'job', 'handled' => false]);
             }
             $this->unit()?->setError($error->getMessage());
             $this->endUnit();
