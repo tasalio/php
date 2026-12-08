@@ -21,7 +21,7 @@ Implements SDK spec 1.0.0.
 - A forked child sends on its own connection, from its first capture.
 - A unit of work started inside another (a sync job in a request, `Artisan::call` in a job) nests, and the outer one gets its scope back.
 - Laravel: one client per process, built in `register()`; the user comes from the auth guard only during a request; failed jobs and scheduled tasks follow the handler's `dontReport`; sending happens after the terminating callbacks and `defer()`; Octane tasks and ticks get a fresh scope; queue workers send between jobs and when stopping.
-- Symfony: `kernel.reset` ends and sends what is still open; a Messenger failure that will be retried is `handled`; the Monolog handler skips the `event` channel.
+- Symfony: `kernel.reset` ends and sends what is still open; a Messenger failure is reported unhandled on every attempt, retried or not; the Monolog handler skips the `event` channel.
 - Queries and HTTP calls are not made into spans when the request is not sampled.
 - Every framework hook runs in the client's guard: a failure there is logged, never thrown into the app.
 

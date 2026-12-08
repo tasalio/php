@@ -76,7 +76,7 @@ final class SymfonyTest extends TestCase
         self::assertSame(['order' => '2'], $errors[0]['tags'] ?? null, 'a tag from request 1 reached request 2');
     }
 
-    public function testAMessengerFailureThatWillBeRetriedIsHandled(): void
+    public function testAMessengerFailureIsUnhandledWhetherOrNotItWillBeRetried(): void
     {
         $subscriber = $this->kernel->getContainer()->get('test.subscriber');
         self::assertInstanceOf(TasalioSubscriber::class, $subscriber);
@@ -92,7 +92,7 @@ final class SymfonyTest extends TestCase
 
         $errors = $this->transport->records('/v1/errors', 'errors');
         self::assertSame(['handler broke', 'handler broke again'], array_map(static fn (array $e): mixed => Wire::get($e, 'exceptions', 0, 'value'), $errors));
-        self::assertSame([true, false], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'handled'), $errors));
+        self::assertSame([false, false], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'handled'), $errors));
     }
 
     public function testResetEndsAndSendsWhatIsStillOpen(): void
