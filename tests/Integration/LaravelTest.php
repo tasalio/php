@@ -191,6 +191,7 @@ final class LaravelTest extends TestCase
         $errors = $this->transport->records('/v1/errors', 'errors');
         self::assertSame(['job failed', 'task failed'], array_map(static fn (array $e): mixed => Wire::get($e, 'exceptions', 0, 'value'), $errors));
         self::assertSame(['job', 'job'], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'type'), $errors));
+        self::assertSame([false, false], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'handled'), $errors));
     }
 
     public function testATickBetweenRequestsGetsAFreshScope(): void

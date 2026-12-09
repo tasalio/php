@@ -4,21 +4,26 @@ declare(strict_types=1);
 
 namespace Tasalio\Tests\Integration;
 
+use Monolog\Logger;
 use PHPUnit\Framework\TestCase;
-use Psr\Log\NullLogger;
 use Symfony\Bundle\FrameworkBundle\FrameworkBundle;
 use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
 use Symfony\Component\DependencyInjection\Compiler\CompilerPassInterface;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 use Symfony\Component\DependencyInjection\Reference;
+use Symfony\Component\EventDispatcher\EventDispatcherInterface;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Kernel;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\Event\WorkerMessageFailedEvent;
 use Symfony\Component\Messenger\Event\WorkerMessageReceivedEvent;
+use Symfony\Component\Messenger\EventListener\StopWorkerOnMessageLimitListener;
 use Symfony\Component\Messenger\Exception\HandlerFailedException;
+use Symfony\Component\Messenger\MessageBusInterface;
+use Symfony\Component\Messenger\Transport\Receiver\ReceiverInterface;
+use Symfony\Component\Messenger\Worker;
 use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
 use Symfony\Contracts\Service\ResetInterface;
 use Tasalio\Client;
@@ -27,6 +32,8 @@ use Tasalio\Symfony\TasalioBundle;
 use Tasalio\Symfony\TasalioSubscriber;
 use Tasalio\Tests\Support\RecordingTransport;
 use Tasalio\Tests\Support\Wire;
+
+use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
 
 /**
  * The bundle in a real kernel: requests, Messenger failures, and `kernel.reset` between the
@@ -86,13 +93,46 @@ final class SymfonyTest extends TestCase
         $subscriber->received(new WorkerMessageReceivedEvent($envelope, 'async'));
         $retried = new WorkerMessageFailedEvent($envelope, 'async', $failure);
         $retried->setForRetry();
+        $subscriber->failure($retried);
         $subscriber->failed($retried);
         $subscriber->received(new WorkerMessageReceivedEvent($envelope, 'async'));
-        $subscriber->failed(new WorkerMessageFailedEvent($envelope, 'async', new HandlerFailedException($envelope, [new \RuntimeException('handler broke again')])));
+        $last = new WorkerMessageFailedEvent($envelope, 'async', new HandlerFailedException($envelope, [new \RuntimeException('handler broke again')]));
+        $subscriber->failure($last);
+        $subscriber->failed($last);
 
         $errors = $this->transport->records('/v1/errors', 'errors');
         self::assertSame(['handler broke', 'handler broke again'], array_map(static fn (array $e): mixed => Wire::get($e, 'exceptions', 0, 'value'), $errors));
         self::assertSame([false, false], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'handled'), $errors));
+    }
+
+    public function testAFailureMessengerLogsBeforeGivingUpIsOneUnhandledJobError(): void
+    {
+        $container = $this->kernel->getContainer();
+        $bus = $container->get('test.bus');
+        $receiver = $container->get('test.receiver');
+        $dispatcher = $container->get('event_dispatcher');
+        self::assertInstanceOf(MessageBusInterface::class, $bus);
+        self::assertInstanceOf(ReceiverInterface::class, $receiver);
+        self::assertInstanceOf(EventDispatcherInterface::class, $dispatcher);
+        $bus->dispatch(new BrokenMessage());
+
+        $dispatcher->addSubscriber(new StopWorkerOnMessageLimitListener(1));
+        (new Worker(['async' => $receiver], $bus, $dispatcher))->run();
+
+        $errors = $this->transport->records('/v1/errors', 'errors');
+        self::assertSame(['handler broke'], array_map(static fn (array $e): mixed => Wire::get($e, 'exceptions', 0, 'value'), $errors));
+        self::assertSame(['type' => 'job', 'handled' => false, 'synthetic' => false], $errors[0]['mechanism'] ?? null);
+        $traces = [];
+        foreach ($this->transport->records('/v1/logs', 'resourceLogs') as $resource) {
+            $lines = Wire::get($resource, 'scopeLogs', 0, 'logRecords');
+            foreach (\is_array($lines) ? $lines : [] as $line) {
+                $body = Wire::get($line, 'body', 'stringValue');
+                if (\is_string($body) && str_starts_with($body, 'Error thrown while handling message')) {
+                    $traces[] = Wire::get($line, 'traceId');
+                }
+            }
+        }
+        self::assertSame([$errors[0]['trace_id'] ?? null], $traces, 'the line Messenger logs about the failure is not on the message\'s trace');
     }
 
     public function testResetEndsAndSendsWhatIsStillOpen(): void
@@ -145,11 +185,17 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 
     protected function configureContainer(ContainerConfigurator $container): void
     {
-        $container->extension('framework', ['test' => true, 'http_method_override' => false, 'handle_all_throwables' => true, 'php_errors' => ['log' => false]]);
+        $container->extension('framework', ['test' => true, 'http_method_override' => false, 'handle_all_throwables' => true, 'php_errors' => ['log' => false], 'messenger' => [
+            'transports' => ['async' => ['dsn' => 'in-memory://', 'retry_strategy' => ['max_retries' => 0]]],
+            'routing' => [BrokenMessage::class => 'async'],
+        ]]);
         $container->extension('tasalio', ['key' => 'tsl_sk_symfony', 'enabled' => true, 'options' => ['autoFlush' => false]]);
         $container->services()->set('test.transport', RecordingTransport::class)->factory([self::class, 'transport']);
         $container->services()->alias('test.subscriber', TasalioSubscriber::class)->public();
-        $container->services()->set('logger', NullLogger::class);
+        $container->services()->alias('test.bus', 'messenger.default_bus')->public();
+        $container->services()->alias('test.receiver', 'messenger.transport.async')->public();
+        $container->services()->set(BrokenHandler::class)->tag('messenger.message_handler');
+        $container->services()->set('logger', Logger::class)->args(['app', [service('tasalio.monolog_handler')]]);
     }
 
     public function process(ContainerBuilder $container): void
@@ -168,5 +214,17 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     protected function configureRoutes(RoutingConfigurator $routes): void
     {
         $routes->add('order', '/orders/{id}')->controller('kernel::order');
+    }
+}
+
+final class BrokenMessage
+{
+}
+
+final class BrokenHandler
+{
+    public function __invoke(BrokenMessage $message): void
+    {
+        throw new \RuntimeException('handler broke');
     }
 }
