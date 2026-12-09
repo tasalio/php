@@ -196,12 +196,13 @@ final class LogsTest extends TestCase
         self::assertSame([$expected('alice'), $expected('bob'), []], $sent);
     }
 
-    public function testAPublicKeySendsNoLogsAndSaysSoOnce(): void
+    public function testAPublicKeySendsNoLogsOrSpansAndSaysSoOnce(): void
     {
         $transport = new RecordingTransport();
         $client = $this->client($transport, ['key' => 'tsl_pk_test']);
         $client->log('warn', 'nowhere to go');
         $client->log('warn', 'nowhere to go');
+        $client->startSpan('nowhere to go', static fn () => null);
         self::assertTrue($client->flush());
 
         self::assertSame([], $transport->requests);

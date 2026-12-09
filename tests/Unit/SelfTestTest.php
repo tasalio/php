@@ -26,13 +26,16 @@ final class SelfTestTest extends TestCase
     {
         $results = SelfTest::run(new Client(['logger' => static function (): void {}, 'autoFlush' => false, ...$options]));
 
-        return array_map(static fn (array $r): string => ($r['ok'] ? 'ok' : 'fail').' '.$r['signal'].' '.$r['detail'], $results);
+        return array_map(static fn (array $r): string => match ($r['ok']) {
+            true => 'ok', false => 'fail', null => 'off'
+        }.' '.$r['signal'].' '.$r['detail'], $results);
     }
 
     public function testAClientThatSendsNothingFailsAndSaysWhy(): void
     {
-        self::assertSame(['fail setup nothing is sent: enabled is false'], self::lines(['key' => 'tsl_sk_unit', 'enabled' => false]));
-        self::assertSame(['fail setup nothing is sent: no key, set TASALIO_KEY'], self::lines([]));
+        self::assertSame(['fail setup nothing was sent: Tasalio is switched off (enabled is false)'], self::lines(['key' => 'tsl_sk_unit', 'enabled' => false]));
+        self::assertSame(['fail setup nothing was sent: Tasalio is switched off (enabled is false)'], self::lines(['enabled' => false]));
+        self::assertSame(['fail setup nothing was sent: the key is missing, set TASALIO_KEY'], self::lines([]));
     }
 
     public function testEachSignalIsSentAndAnswersForItself(): void
@@ -56,5 +59,28 @@ final class SelfTestTest extends TestCase
             self::lines(['key' => 'tsl_pk_unit', 'transport' => $transport]),
         );
         self::assertSame(['/v1/errors', '/v1/batch'], array_column($transport->requests, 'path'));
+    }
+
+    public function testASignalTheAppSwitchedOffSaysSoAndIsNotSent(): void
+    {
+        $transport = new RecordingTransport();
+
+        self::assertSame(
+            ['off error the errors option is false', 'ok event accepted', 'ok log accepted', 'off span the traces option is false'],
+            self::lines(['key' => 'tsl_sk_unit', 'transport' => $transport, 'errors' => false, 'traces' => false]),
+        );
+        self::assertSame(['/v1/batch', '/v1/logs'], array_column($transport->requests, 'path'));
+        self::assertSame(
+            ['ok error accepted', 'off event the events option is false', 'off log the logs option is false', 'fail span not sent: logs and spans need the secret key (tsl_sk_…)'],
+            self::lines(['key' => 'tsl_pk_unit', 'transport' => new RecordingTransport(), 'events' => false, 'logs' => false]),
+        );
+    }
+
+    public function testTheTestSpanIsSentWhateverTheSampleRate(): void
+    {
+        $transport = new RecordingTransport();
+
+        self::assertSame('ok span accepted', self::lines(['key' => 'tsl_sk_unit', 'transport' => $transport, 'tracesSampleRate' => 0.0])[3]);
+        self::assertContains('/v1/traces', array_column($transport->requests, 'path'));
     }
 }

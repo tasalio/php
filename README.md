@@ -178,6 +178,8 @@ Queries and HTTP calls are not turned into spans when the request is not sampled
 
 `debug: true` (or `TASALIO_DEBUG=1`) logs every drop, hold, retry and response code, through `logger` when you give one. In Laravel, `config/tasalio.php` takes the same options in snake_case, and any other under `options`; in Symfony, `tasalio.yaml` does.
 
+`tasalio:test` sends an error, an event, a log line and a span, and prints `ok`, `fail` or `off` for each. It exits 1 when one was refused or not sent, or when Tasalio is switched off or has no key, and says which. A signal you switched off (`logs: false`) is `off` and does not fail it.
+
 OpenTelemetry users can add `Tasalio\OpenTelemetry\IdentitySpanProcessor` and `IdentityLogRecordProcessor` to their providers, to put the user, device and session on what they already export.
 
 ## Support and stability

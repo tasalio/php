@@ -204,7 +204,11 @@ final class LaravelTest extends TestCase
 
         $this->app->instance(Client::class, new Client(['key' => 'tsl_sk_laravel', 'enabled' => false]));
         self::assertSame(1, $console->call('tasalio:test', [], $output));
-        self::assertSame('fail setup nothing is sent: enabled is false', trim($output->fetch()));
+        self::assertSame('fail setup nothing was sent: Tasalio is switched off (enabled is false)', trim($output->fetch()));
+
+        $this->app->instance(Client::class, new Client(['key' => 'tsl_sk_laravel', 'transport' => $this->transport, 'logs' => false]));
+        self::assertSame(0, $console->call('tasalio:test', [], $output), 'a signal that is off does not fail the test');
+        self::assertSame(['ok   error accepted', 'ok   event accepted', 'off  log   the logs option is false', 'ok   span  accepted'], explode("\n", trim($output->fetch())));
     }
 
     public function testATickBetweenRequestsGetsAFreshScope(): void

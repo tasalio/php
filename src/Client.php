@@ -615,7 +615,7 @@ final class Client
             $trace = $scope->trace();
             // Decided once, at the root, unless the caller decided already.
             $trace->sampled ??= Sampling::sampled($trace->id, $this->o->tracesSampleRate);
-            $recording = $trace->sampled && $this->o->traces && $this->o->inert === null && !$this->closed;
+            $recording = $trace->sampled && $this->o->traces && $this->o->secretKey && $this->o->inert === null && !$this->closed;
             if ($recording && ++$trace->spans > Trace::MAX_SPANS) {
                 $recording = false;
                 $this->drop('queue_overflow', 'span');
@@ -1153,7 +1153,7 @@ final class Client
         if ($exception instanceof \Throwable && LogRecord::SEVERITY[$severity] >= LogRecord::SEVERITY['error'] && !isset($this->reported[$exception->getPrevious() ?? $exception])) {
             $this->captureException($exception, ['mechanism' => 'logger']);
         }
-        if (!$this->o->logs || $this->dispatcher->otlpStopped()) {
+        if (!$this->o->logs || !$this->o->secretKey || $this->dispatcher->otlpStopped()) {
             return;
         }
         if ($this->dispatcher->logsFull()) {
