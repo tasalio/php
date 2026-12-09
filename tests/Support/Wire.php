@@ -36,4 +36,14 @@ final class Wire
 
         return null;
     }
+
+    /**
+     * The lines a console command wrote, which end as the platform ends them.
+     *
+     * @return list<string>
+     */
+    public static function lines(string $output): array
+    {
+        return preg_split('/\R/', trim($output)) ?: [];
+    }
 }

@@ -143,7 +143,7 @@ final class SymfonyTest extends TestCase
         $tester = new CommandTester((new Application($this->kernel))->find('tasalio:test'));
 
         self::assertSame(0, $tester->execute([]), $tester->getDisplay());
-        self::assertSame(['ok   error accepted', 'ok   event accepted', 'ok   log   accepted', 'ok   span  accepted'], explode("\n", trim($tester->getDisplay())));
+        self::assertSame(['ok   error accepted', 'ok   event accepted', 'ok   log   accepted', 'ok   span  accepted'], Wire::lines($tester->getDisplay()));
     }
 
     public function testResetEndsAndSendsWhatIsStillOpen(): void
