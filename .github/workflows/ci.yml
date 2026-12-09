@@ -9,17 +9,20 @@ permissions:
 
 jobs:
   test:
-    name: PHP ${{ matrix.php }} ${{ matrix.os }} ${{ matrix.deps }}
+    name: PHP ${{ matrix.php }} ${{ matrix.os }} ${{ matrix.deps }}${{ matrix.symfony && format(' Symfony {0}', matrix.symfony) || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
+        # Highest is Laravel 12 with Symfony 7.4 on PHP 8.2, Laravel 13 with Symfony 8 from PHP 8.4.
         php: ['8.2', '8.3', '8.4', '8.5']
         deps: [highest]
         include:
-          # The oldest framework and Monolog releases the package allows.
+          # The oldest releases that install together: Laravel 12.0, Symfony 7.2, Monolog 3.5.
           - { os: ubuntu-latest, php: '8.2', deps: lowest }
+          # Symfony 6.4 and Monolog 2.9 are older than any Laravel this package supports, so without it.
+          - { os: ubuntu-latest, php: '8.2', deps: highest, symfony: '6.4.*' }
           # PHP on Windows: no CA bundle, no pcntl, no POSIX signals.
           - { os: windows-latest, php: '8.2', deps: highest }
           - { os: windows-latest, php: '8.5', deps: highest }
@@ -30,9 +33,21 @@ jobs:
           php-version: ${{ matrix.php }}
           extensions: curl, zlib, fileinfo, mbstring, pdo_sqlite${{ matrix.os == 'ubuntu-latest' && ', pcntl, posix' || '' }}
           coverage: none
+      - if: matrix.symfony
+        run: |
+          composer global config --no-plugins allow-plugins.symfony/flex true
+          composer global require --no-interaction --no-progress symfony/flex
+          composer remove --dev --no-update laravel/framework
+          composer require --dev --no-update 'monolog/monolog:2.9.*'
       - run: composer update --no-interaction --no-progress --prefer-dist ${{ matrix.deps == 'lowest' && '--prefer-lowest' || '' }}
+        env:
+          SYMFONY_REQUIRE: ${{ matrix.symfony }}
       - name: Unit tests, spec fixtures and framework integration tests
+        if: ${{ !matrix.symfony }}
         run: vendor/bin/phpunit
+      - name: The bundle and the Monolog handler
+        if: matrix.symfony
+        run: vendor/bin/phpunit tests/Integration/SymfonyTest.php tests/Unit/SymfonySignInTest.php tests/Unit/MonologHandlerTest.php
 
   analyse:
     runs-on: ubuntu-latest
