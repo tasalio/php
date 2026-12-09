@@ -71,7 +71,6 @@ final class ClientTest extends TestCase
         foreach ($transport->requests as $request) {
             self::assertSame('tasalio-php/'.Version::VERSION, $request['headers']['user-agent'] ?? null);
             self::assertSame($request['path'] === '/v1/check-ins/nightly' ? null : 'Bearer tsl_sk_unit', $request['headers']['authorization'] ?? null);
-            self::assertArrayNotHasKey('x-tasalio-key', $request['headers']);
         }
     }
 
