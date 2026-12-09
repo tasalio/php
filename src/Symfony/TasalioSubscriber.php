@@ -76,7 +76,8 @@ final class TasalioSubscriber implements EventSubscriberInterface, ResetInterfac
                 SendMessageToTransportsEvent::class => ['stamp', 0],
                 WorkerMessageReceivedEvent::class => ['received', 0],
                 WorkerMessageHandledEvent::class => ['handled', -1024],
-                WorkerMessageFailedEvent::class => ['failed', 0],
+                // Messenger's own listener logs the failure at priority 100; the report comes before that line.
+                WorkerMessageFailedEvent::class => [['failure', 128], ['failed', 0]],
             ];
         }
         if (class_exists(PreRunEvent::class)) {
@@ -214,7 +215,7 @@ final class TasalioSubscriber implements EventSubscriberInterface, ResetInterfac
         });
     }
 
-    public function failed(WorkerMessageFailedEvent $event): void
+    public function failure(WorkerMessageFailedEvent $event): void
     {
         $this->client->guard(function () use ($event): void {
             $error = $event->getThrowable();
@@ -222,7 +223,13 @@ final class TasalioSubscriber implements EventSubscriberInterface, ResetInterfac
             foreach ($errors as $wrapped) {
                 $this->client->captureException($wrapped, ['mechanism' => 'job', 'handled' => false]);
             }
-            $this->unit()?->setError($error->getMessage());
+        });
+    }
+
+    public function failed(WorkerMessageFailedEvent $event): void
+    {
+        $this->client->guard(function () use ($event): void {
+            $this->unit()?->setError($event->getThrowable()->getMessage());
             $this->endUnit();
         });
     }

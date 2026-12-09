@@ -1141,7 +1141,8 @@ final class Client
         $options = $this->arrayArgument('log', 'options', $options);
 
         $exception = $attributes['exception'] ?? null;
-        if ($exception instanceof \Throwable && LogRecord::SEVERITY[$severity] >= LogRecord::SEVERITY['error']) {
+        // A logged wrapper around a failure already reported (Messenger's HandlerFailedException) is that failure again.
+        if ($exception instanceof \Throwable && LogRecord::SEVERITY[$severity] >= LogRecord::SEVERITY['error'] && !isset($this->reported[$exception->getPrevious() ?? $exception])) {
             $this->captureException($exception, ['mechanism' => 'logger']);
         }
         if (!$this->o->logs || $this->dispatcher->otlpStopped()) {
