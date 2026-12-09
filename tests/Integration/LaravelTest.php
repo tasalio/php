@@ -200,7 +200,7 @@ final class LaravelTest extends TestCase
     {
         $console = $this->app->make(ConsoleKernel::class);
         self::assertSame(0, $console->call('tasalio:test', [], $output = new BufferedOutput()));
-        self::assertSame(['ok   error accepted', 'ok   event accepted', 'ok   log   accepted', 'ok   span  accepted'], explode("\n", trim($output->fetch())));
+        self::assertSame(['ok   error accepted', 'ok   event accepted', 'ok   log   accepted', 'ok   span  accepted'], Wire::lines($output->fetch()));
 
         $this->app->instance(Client::class, new Client(['key' => 'tsl_sk_laravel', 'enabled' => false]));
         self::assertSame(1, $console->call('tasalio:test', [], $output));
@@ -208,7 +208,7 @@ final class LaravelTest extends TestCase
 
         $this->app->instance(Client::class, new Client(['key' => 'tsl_sk_laravel', 'transport' => $this->transport, 'logs' => false]));
         self::assertSame(0, $console->call('tasalio:test', [], $output), 'a signal that is off does not fail the test');
-        self::assertSame(['ok   error accepted', 'ok   event accepted', 'off  log   the logs option is false', 'ok   span  accepted'], explode("\n", trim($output->fetch())));
+        self::assertSame(['ok   error accepted', 'ok   event accepted', 'off  log   the logs option is false', 'ok   span  accepted'], Wire::lines($output->fetch()));
     }
 
     public function testATickBetweenRequestsGetsAFreshScope(): void
