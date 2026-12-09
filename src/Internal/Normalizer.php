@@ -234,16 +234,8 @@ final class Normalizer
      */
     public static function isSensitiveKey(string $key, array $extra = []): bool
     {
-        return self::matches($key, [...self::SENSITIVE, ...$extra]);
-    }
-
-    /**
-     * @param list<string> $entries
-     */
-    public static function matches(string $key, array $entries): bool
-    {
         $words = ' '.implode(' ', self::words($key)).' ';
-        foreach ($entries as $entry) {
+        foreach ([...self::SENSITIVE, ...$extra] as $entry) {
             $run = implode(' ', self::words($entry));
             if ($run !== '' && str_contains($words, ' '.$run.' ')) {
                 return true;
