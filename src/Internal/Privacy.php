@@ -32,7 +32,7 @@ final class Privacy
             }
             $out[$name] = match (true) {
                 $name === 'referer' => self::url($value),
-                preg_match(self::SENSITIVE_HEADER, $name) === 1, Normalizer::matches($name, $redactedKeys) => Scrub::FILTERED,
+                preg_match(self::SENSITIVE_HEADER, $name) === 1, Normalizer::isSensitiveKey($name, $redactedKeys) => Scrub::FILTERED,
                 default => $value,
             };
         }
@@ -44,7 +44,7 @@ final class Privacy
     {
         return implode('/', array_map(static function (string $segment): string {
             $text = rawurldecode($segment);
-            $id = preg_match('/^\d+$/', $text) === 1 || str_contains($text, '@') || (\strlen($text) >= 16 && preg_match('/\d|^[\da-f-]+$/i', $text) === 1);
+            $id = preg_match('/^\d+$/', $text) === 1 || str_contains($text, '@') || (preg_match('/^.{16}/su', $text) !== 0 && preg_match('/\d|^[\da-f-]+$/i', $text) === 1);
 
             return $id ? '*' : $segment;
         }, explode('/', explode('#', explode('?', $path, 2)[0], 2)[0])));
