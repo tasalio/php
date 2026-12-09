@@ -62,22 +62,14 @@ jobs:
       - run: vendor/bin/php-cs-fixer fix --dry-run --diff
 
   spec:
-    # tasalio/spec is private: the check needs a SPEC_TOKEN secret that can read it.
     runs-on: ubuntu-latest
-    env:
-      HAS_SPEC_TOKEN: ${{ secrets.SPEC_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v5
-      - if: env.HAS_SPEC_TOKEN != 'true'
-        run: echo "::warning::No SPEC_TOKEN secret, so the vendored spec is not compared with tasalio/spec."
-      - if: env.HAS_SPEC_TOKEN == 'true'
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           repository: tasalio/spec
           path: .spec
-          token: ${{ secrets.SPEC_TOKEN }}
       - name: Vendored spec is current
-        if: env.HAS_SPEC_TOKEN == 'true'
         run: .spec/bin/sync --check .
 
   sdk-apps-plan:
