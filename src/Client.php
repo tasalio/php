@@ -21,6 +21,7 @@ use Tasalio\Internal\Logger;
 use Tasalio\Internal\LogRecord;
 use Tasalio\Internal\Normalizer;
 use Tasalio\Internal\Options;
+use Tasalio\Internal\Privacy;
 use Tasalio\Internal\Propagation;
 use Tasalio\Internal\Sampling;
 use Tasalio\Internal\ScopeStore;
@@ -64,10 +65,6 @@ final class Client
     private const MAX_CHECK_IN_BODY_BYTES = 10_000;
     /** A ping holds up the task it reports on, so it waits less than a batch does. */
     private const CHECK_IN_TIMEOUT_MS = 5000;
-
-    /** Headers attached to an error without `sendDefaultPii`. Never cookies or credentials. */
-    private const SAFE_HEADERS = ['user-agent', 'referer', 'accept', 'accept-language', 'content-type', 'content-length', 'host', 'x-request-id', 'x-forwarded-proto'];
-    private const NEVER_HEADERS = ['cookie', 'set-cookie', 'authorization', 'proxy-authorization', 'x-api-key', 'x-tasalio-key'];
 
     private readonly Options $o;
     private readonly Logger $logger;
@@ -699,7 +696,7 @@ final class Client
      * What framework adapters call when a request starts: a fresh scope from the request, the
      * request block for errors, and the request's `SERVER` span. End it with endRequest().
      *
-     * @param array<string, mixed> $request `method`, `path`, `url`, `route`, `headers`, `host`
+     * @param array<string, mixed> $request `method`, `path`, `route`, `headers`, `host`
      */
     public function startRequest(mixed $request = []): Span
     {
@@ -709,10 +706,10 @@ final class Client
         return $this->guarded(function () use ($map, $scope): Span {
             $method = strtoupper(Input::text($map['method'] ?? null) ?? 'GET');
             $path = Input::text($map['path'] ?? null) ?? '/';
-            $scope->setRequest(['method' => $method, 'url' => Input::text($map['url'] ?? null) ?? $path, 'headers' => Propagation::headers($map['headers'] ?? [])]);
+            $scope->setRequest(['method' => $method, 'url' => $path, 'headers' => Propagation::headers($map['headers'] ?? [])]);
             $span = $this->openSpan($method, ['kind' => Span::SERVER, 'attributes' => array_filter([
                 'http.request.method' => $method,
-                'url.path' => $path,
+                'url.path' => Privacy::path($path),
                 'server.address' => Input::text($map['host'] ?? null),
             ], static fn (?string $v): bool => $v !== null && $v !== '')]);
             $scope->setRoot($span);
@@ -743,7 +740,7 @@ final class Client
             $span = $scope->root();
             if ($span !== null && $span->kind === Span::SERVER) {
                 $method = $span->attributes()['http.request.method'] ?? '';
-                $span->setName(trim((\is_string($method) ? $method : '').' '.$route))->setAttribute('http.route', $route);
+                $span->setName(trim((\is_string($method) ? $method : '').' '.$route))->setAttributes(['http.route' => $route, 'url.path' => $route]);
             }
         });
     }
@@ -1328,7 +1325,7 @@ final class Client
         if ($crumbs !== []) {
             $event['breadcrumbs'] = $crumbs;
         }
-        $request = $this->requestBlock($scope->request());
+        $request = $this->requestBlock($scope->request(), $scope->route());
         if ($request !== null) {
             $event['request'] = $request;
         }
@@ -1429,7 +1426,7 @@ final class Client
      *
      * @return array<string, mixed>|null
      */
-    private function requestBlock(?array $request): ?array
+    private function requestBlock(?array $request, ?string $route): ?array
     {
         if ($request === null) {
             return null;
@@ -1439,23 +1436,11 @@ final class Client
             $out['method'] = strtoupper($request['method']);
         }
         if (\is_string($request['url'] ?? null)) {
-            $url = $this->o->sendDefaultPii ? $request['url'] : explode('?', $request['url'], 2)[0];
-            $out['url'] = Bytes::truncate($url, 1024);
-            if ($this->o->sendDefaultPii && \is_string($request['query'] ?? null)) {
-                $out['query'] = Bytes::truncate($request['query'], 1024);
-            }
+            $out['url'] = Bytes::truncate($route ?? Privacy::url($request['url']), 1024);
         }
         if (\is_array($request['headers'] ?? null)) {
             $headers = [];
-            foreach ($request['headers'] as $key => $value) {
-                $name = strtolower((string) $key);
-                $value = Input::header($value);
-                if (\in_array($name, self::NEVER_HEADERS, true) || $value === null) {
-                    continue;
-                }
-                if (!$this->o->sendDefaultPii && !\in_array($name, self::SAFE_HEADERS, true)) {
-                    continue;
-                }
+            foreach (Privacy::headers($request['headers'], $this->o->sendDefaultPii, $this->o->redactedKeys) as $name => $value) {
                 if (\count($headers) >= 50) {
                     break;
                 }

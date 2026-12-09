@@ -273,8 +273,9 @@ final class Scope
     }
 
     /**
-     * The HTTP request this unit of work serves, attached to its errors: `url`, `method`, `headers`,
-     * `query`. Headers other than a safe few are left out unless `sendDefaultPii` is on.
+     * The HTTP request this unit of work serves, attached to its errors: `url`, `method`, `headers`.
+     * The URL is sent as the route, or reduced; headers other than seven safe ones are left out unless
+     * `sendDefaultPii` is on.
      *
      * @param array<string, mixed>|null $request
      */

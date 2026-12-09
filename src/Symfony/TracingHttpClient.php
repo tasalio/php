@@ -12,6 +12,7 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
 use Symfony\Contracts\Service\ResetInterface;
 use Tasalio\Client;
+use Tasalio\Internal\Privacy;
 use Tasalio\Span;
 
 /**
@@ -38,7 +39,7 @@ final class TracingHttpClient implements HttpClientInterface, ResetInterface
             $root = $tasalio->scope()->root();
             $span = $root !== null && $root->recording && !$root->isEnded() ? $tasalio->openSpan($method, ['kind' => Span::CLIENT, 'attributes' => [
                 'http.request.method' => $method,
-                'url.full' => explode('?', explode('#', $url, 2)[0], 2)[0],
+                'url.full' => Privacy::url($url),
                 'server.address' => (string) parse_url($url, \PHP_URL_HOST),
             ]]) : null;
             $headers = $tasalio->outgoingHeaders($url, $span);
