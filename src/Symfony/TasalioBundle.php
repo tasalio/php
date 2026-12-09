@@ -33,7 +33,7 @@ final class TasalioBundle extends AbstractBundle
                 ->scalarNode('key')->defaultValue('%env(default::TASALIO_KEY)%')->end()
                 ->scalarNode('host')->defaultNull()->end()
                 ->scalarNode('enabled')->defaultNull()->info('Off in the test environment unless set')->end()
-                ->scalarNode('environment')->defaultValue('%kernel.environment%')->end()
+                ->scalarNode('environment')->defaultValue('%env(default:kernel.environment:TASALIO_ENVIRONMENT)%')->end()
                 ->scalarNode('release')->defaultNull()->end()
                 ->scalarNode('service')->defaultNull()->end()
                 ->scalarNode('proxy')->defaultValue('%env(default::TASALIO_PROXY)%')->info('An HTTP proxy for sending; PHP-FPM hides HTTPS_PROXY from cURL by default')->end()

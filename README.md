@@ -153,7 +153,7 @@ Queries and HTTP calls are not turned into spans when the request is not sampled
 | `host` | `TASALIO_HOST` | `https://in.tasalio.com` |
 | `enabled` | `TASALIO_ENABLED` | `true` |
 | `release` | `TASALIO_RELEASE` | from the platform (Vercel, Render, Railway, Heroku, GitHub Actions, GitLab, Forge, Vapor, Cloud) |
-| `environment` | `TASALIO_ENVIRONMENT` | `production` |
+| `environment` | `TASALIO_ENVIRONMENT` | `production`; Laravel: `APP_ENV`; Symfony: the kernel environment |
 | `service` | `TASALIO_SERVICE`, `OTEL_SERVICE_NAME` | the Composer package name |
 | `errors`, `events`, `logs`, `traces` | | `true` |
 | `errorSampleRate`, `eventSampleRate` | | `1.0` |

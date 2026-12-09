@@ -10,7 +10,7 @@ namespace Tasalio\Internal;
  * Pure, so the whole transport policy is testable without a socket. `spec/fixtures/responses.json`
  * is the table, and four of its rows lose data when wrong: any 2xx means accepted (drop the batch),
  * 503 means NOT stored (keep it), 429 is never retried inline (hold the categories, send later),
- * and a redirect is never followed (it would carry the write key and the body to wherever it
+ * and a redirect is never followed (it would carry the key and the body to wherever it
  * points).
  *
  * The body decides first: its error code says why, where a header only says how long.
@@ -52,7 +52,7 @@ final class ResponsePolicy
         }
 
         // A redirect is a misconfigured host. Nothing sent to it lands where it should, and
-        // following it would hand the body and the write key to another location.
+        // following it would hand the body and the key to another location.
         if ($status >= 300 && $status < 400) {
             return new Decision(Decision::SHUTDOWN, 0, 'redirect');
         }
