@@ -18,12 +18,12 @@ final class SelfTest
     /**
      * @return list<array{signal: string, ok: bool, detail: string}>
      */
-    public static function run(Client $client, string $key): array
+    public static function run(Client $client): array
     {
-        if ($key === '') {
-            return [['signal' => 'key', 'ok' => false, 'detail' => 'no key: set TASALIO_KEY']];
+        $o = $client->options();
+        if ($o->inert !== null) {
+            return [['signal' => 'setup', 'ok' => false, 'detail' => "nothing is sent: {$o->inert}".($o->inert === 'no key' ? ', set TASALIO_KEY' : '')]];
         }
-        $public = str_starts_with($key, 'tsl_pk_');
         $steps = [
             'error' => static fn () => $client->captureException(new \RuntimeException('This is a test error from tasalio:test')),
             'event' => static fn () => $client->track('tasalio_test'),
@@ -32,7 +32,7 @@ final class SelfTest
         ];
         $out = [];
         foreach ($steps as $signal => $send) {
-            if ($public && ($signal === 'log' || $signal === 'span')) {
+            if (!$o->secretKey && ($signal === 'log' || $signal === 'span')) {
                 $out[] = ['signal' => $signal, 'ok' => false, 'detail' => 'not sent: logs and spans need the secret key (tsl_sk_…)'];
                 continue;
             }

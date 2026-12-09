@@ -11,6 +11,7 @@ use Illuminate\Console\Events\ScheduledTaskStarting;
 use Illuminate\Console\Scheduling\CacheEventMutex;
 use Illuminate\Console\Scheduling\Event as ScheduledEvent;
 use Illuminate\Container\Container;
+use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Contracts\Queue\Job;
@@ -30,6 +31,7 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Console\Output\BufferedOutput;
 use Tasalio\Client;
 use Tasalio\Laravel\TasalioServiceProvider;
 use Tasalio\Span;
@@ -192,6 +194,17 @@ final class LaravelTest extends TestCase
         self::assertSame(['job failed', 'task failed'], array_map(static fn (array $e): mixed => Wire::get($e, 'exceptions', 0, 'value'), $errors));
         self::assertSame(['job', 'job'], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'type'), $errors));
         self::assertSame([false, false], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'handled'), $errors));
+    }
+
+    public function testTheTestCommandSaysWhatArrivedAndFailsWhenTheClientIsOff(): void
+    {
+        $console = $this->app->make(ConsoleKernel::class);
+        self::assertSame(0, $console->call('tasalio:test', [], $output = new BufferedOutput()));
+        self::assertSame(['ok   error accepted', 'ok   event accepted', 'ok   log   accepted', 'ok   span  accepted'], explode("\n", trim($output->fetch())));
+
+        $this->app->instance(Client::class, new Client(['key' => 'tsl_sk_laravel', 'enabled' => false]));
+        self::assertSame(1, $console->call('tasalio:test', [], $output));
+        self::assertSame('fail setup nothing is sent: enabled is false', trim($output->fetch()));
     }
 
     public function testATickBetweenRequestsGetsAFreshScope(): void

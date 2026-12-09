@@ -17,8 +17,7 @@ final class TestCommand extends Command
 
     public function handle(Client $client): int
     {
-        $key = config('tasalio.key');
-        $results = SelfTest::run($client, \is_string($key) ? $key : '');
+        $results = SelfTest::run($client);
         if ($this->option('json')) {
             $this->line((string) json_encode($results, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE));
         } else {
