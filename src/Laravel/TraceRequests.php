@@ -32,7 +32,6 @@ final class TraceRequests
             $this->client->startRequest([
                 'method' => $request->getMethod(),
                 'path' => '/'.ltrim($request->path(), '/'),
-                'url' => $request->fullUrl(),
                 'headers' => $request->headers->all(),
                 'host' => $request->getHost(),
             ]);

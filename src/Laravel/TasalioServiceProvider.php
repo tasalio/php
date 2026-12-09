@@ -35,6 +35,7 @@ use Monolog\Logger;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 use Tasalio\Client;
+use Tasalio\Internal\Privacy;
 use Tasalio\Internal\Sql;
 use Tasalio\Monolog\TasalioHandler;
 use Tasalio\Span;
@@ -321,7 +322,7 @@ final class TasalioServiceProvider extends ServiceProvider
                 $uri = $request->getUri();
                 $span = $this->recording() ? $client->openSpan($request->getMethod(), ['kind' => Span::CLIENT, 'attributes' => [
                     'http.request.method' => $request->getMethod(),
-                    'url.full' => (string) $uri->withQuery('')->withFragment('')->withUserInfo(''),
+                    'url.full' => Privacy::url((string) $uri),
                     'server.address' => $uri->getHost(),
                 ]]) : null;
                 foreach ($client->outgoingHeaders((string) $uri, $span) as $name => $value) {

@@ -108,7 +108,6 @@ final class TasalioSubscriber implements EventSubscriberInterface, ResetInterfac
             $this->client->startRequest([
                 'method' => $request->getMethod(),
                 'path' => $request->getPathInfo(),
-                'url' => $request->getUri(),
                 'headers' => $request->headers->all(),
                 'host' => $request->getHost(),
             ]);

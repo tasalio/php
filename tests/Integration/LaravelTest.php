@@ -29,6 +29,7 @@ use Illuminate\Routing\Events\RouteMatched;
 use Illuminate\Routing\Route as RouteObject;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Output\BufferedOutput;
@@ -70,6 +71,12 @@ final class LaravelTest extends TestCase
                     app()->terminating(static fn () => Container::getInstance()->make(Client::class)->track('after_response'));
 
                     return 'order '.$id;
+                });
+                Route::get('/charges/{id}', static function (string $id) {
+                    Http::fake();
+                    Http::get('https://user:pass@api.example.com/v1/charges/'.$id.'?expand=1');
+
+                    throw new \RuntimeException('charge failed');
                 });
                 Route::get('/checkout', static function () use ($transport) {
                     Auth::setUser(new GenericUser(['id' => '42']));
@@ -114,6 +121,23 @@ final class LaravelTest extends TestCase
         $query = $this->span(Span::CLIENT);
         self::assertSame($server['spanId'], $query['parentSpanId']);
         self::assertContains('after_response', array_column($this->transport->records('/v1/batch', 'batch'), 'name'));
+    }
+
+    public function testARequestSendsItsRouteSafeHeadersAndReducedUrls(): void
+    {
+        $kernel = $this->app->make(Kernel::class);
+        $request = Request::create('/charges/ch_3NqLk2Ab9xYz0123?token=abc', server: [
+            'HTTP_USER_AGENT' => 'curl/8', 'HTTP_REFERER' => 'https://app.example.com/u/dana@example.com?x=1', 'HTTP_X_API_KEY' => 'k1', 'HTTP_CF_CONNECTING_IP' => '203.0.113.7',
+        ]);
+        $kernel->terminate($request, $kernel->handle($request));
+
+        $errors = $this->transport->records('/v1/errors', 'errors');
+        self::assertSame('/charges/{id}', Wire::get($errors, 0, 'request', 'url'));
+        self::assertEqualsCanonicalizing(['host', 'user-agent', 'referer', 'accept', 'accept-language'], array_keys((array) Wire::get($errors, 0, 'request', 'headers')));
+        self::assertSame('https://app.example.com/u/*', Wire::get($errors, 0, 'request', 'headers', 'referer'));
+        $server = $this->span(Span::SERVER);
+        self::assertSame('/charges/{id}', Wire::attribute($server, 'url.path'));
+        self::assertSame('https://api.example.com/v1/charges/*', Wire::attribute($this->span(Span::CLIENT), 'url.full'));
     }
 
     public function testASyncJobNestsInTheRequestAndIgnoredFailuresStayIgnored(): void

@@ -15,6 +15,7 @@ use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\EventDispatcher\EventDispatcherInterface;
+use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Kernel;
@@ -32,6 +33,7 @@ use Tasalio\Client;
 use Tasalio\Span;
 use Tasalio\Symfony\TasalioBundle;
 use Tasalio\Symfony\TasalioSubscriber;
+use Tasalio\Symfony\TracingHttpClient;
 use Tasalio\Tests\Support\RecordingTransport;
 use Tasalio\Tests\Support\Wire;
 
@@ -83,6 +85,28 @@ final class SymfonyTest extends TestCase
         $errors = $this->transport->records('/v1/errors', 'errors');
         self::assertCount(1, $errors);
         self::assertSame(['order' => '2'], $errors[0]['tags'] ?? null, 'a tag from request 1 reached request 2');
+    }
+
+    public function testARequestSendsItsRouteSafeHeadersAndReducedUrls(): void
+    {
+        $request = Request::create('/orders/2?token=abc', server: [
+            'HTTP_REFERER' => 'https://app.example.com/u/dana@example.com?x=1', 'HTTP_X_API_KEY' => 'k1', 'HTTP_CF_CONNECTING_IP' => '203.0.113.7',
+        ]);
+        $this->kernel->terminate($request, $this->kernel->handle($request));
+        $client = $this->kernel->getContainer()->get(Client::class);
+        self::assertInstanceOf(Client::class, $client);
+        $client->startRequest(['path' => '/']);
+        (new TracingHttpClient(new MockHttpClient(), $client))->request('GET', 'https://user:pass@api.example.com/v1/charges/ch_3NqLk2Ab9xYz0123?expand=1')->getContent();
+        $client->endRequest(200);
+        $client->flush();
+
+        $errors = $this->transport->records('/v1/errors', 'errors');
+        self::assertSame('/orders/{id}', Wire::get($errors, 0, 'request', 'url'));
+        self::assertEqualsCanonicalizing(['host', 'user-agent', 'referer', 'accept', 'accept-language'], array_keys((array) Wire::get($errors, 0, 'request', 'headers')));
+        self::assertSame('https://app.example.com/u/*', Wire::get($errors, 0, 'request', 'headers', 'referer'));
+        $attribute = fn (int $kind, string $key): array => array_map(static fn (array $s): ?string => Wire::attribute($s, $key), array_values(array_filter($this->transport->spans(), static fn (array $s): bool => $s['kind'] === $kind)));
+        self::assertSame(['/orders/{id}', '/'], $attribute(Span::SERVER, 'url.path'));
+        self::assertSame(['https://api.example.com/v1/charges/*'], $attribute(Span::CLIENT, 'url.full'));
     }
 
     public function testAMessengerFailureIsUnhandledWhetherOrNotItWillBeRetried(): void

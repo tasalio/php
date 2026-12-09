@@ -12,10 +12,10 @@ namespace Tasalio;
  */
 final class Version
 {
-    public const VERSION = '0.3.0';
+    public const VERSION = '0.3.1';
 
     /** The version of the Tasalio SDK spec this package implements, sent as `$spec`. */
-    public const SPEC = '1.0.0';
+    public const SPEC = '1.3.0';
 
     public const LIB = 'tasalio-php';
 }
