@@ -35,10 +35,7 @@ final class SelfTest
             'event' => ['events', $o->events, static fn () => $client->track('tasalio_test')],
             'log' => ['logs', $o->logs, static fn () => $client->logger()->info('This is a test log line from tasalio:test')],
             'span' => ['traces', $o->traces, static fn () => $client->withScope(static function (Scope $scope) use ($client): void {
-                // Sampled whatever tracesSampleRate is: the test is of the setup, not of the rate.
-                $trace = Trace::fresh();
-                $trace->sampled = true;
-                $scope->setTrace($trace);
+                $scope->setTrace(Trace::fresh());
                 $client->startSpan('tasalio:test', static fn () => null);
             })],
         ];
@@ -49,7 +46,7 @@ final class SelfTest
             } elseif (!$o->secretKey && ($signal === 'log' || $signal === 'span')) {
                 $out[] = ['signal' => $signal, 'ok' => false, 'detail' => 'not sent: logs and spans need the secret key (tsl_sk_…)'];
             } else {
-                $send();
+                $client->unsampled($send);
                 $ok = $client->flush();
                 $out[] = ['signal' => $signal, 'ok' => $ok, 'detail' => $ok ? 'accepted' : 'not accepted; run with TASALIO_DEBUG=1 to see why'];
             }
