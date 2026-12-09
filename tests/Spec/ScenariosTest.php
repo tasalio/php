@@ -89,7 +89,7 @@ final class ScenariosTest extends TestCase
         $reports = [];
         $carrying = [];
         foreach ($transport->requests as $request) {
-            $client = $keyToName[$request['headers']['x-tasalio-key'] ?? ''] ?? $names[0];
+            $client = $keyToName[substr($request['headers']['authorization'] ?? '', 7)] ?? $names[0];
             $body = $request['body'];
             $list = static fn (string $key): array => self::list($body[$key] ?? []);
             if ($request['path'] === '/v1/batch') {

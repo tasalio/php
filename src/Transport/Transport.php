@@ -9,7 +9,7 @@ namespace Tasalio\Transport;
  * to record what would be sent in a test.
  *
  * One attempt, bounded by `$timeoutMs` from start to the last byte of the response. Never follow a
- * redirect: it would carry the body and the `X-Tasalio-Key` header to wherever it points. Return
+ * redirect: it would carry the body and the `Authorization` header to wherever it points. Return
  * status 0 when there was no HTTP answer at all. An exception is treated as no answer.
  */
 interface Transport

@@ -56,7 +56,7 @@ final class LogsDeliveryTest extends TestCase
         $events = array_filter(self::hits(), static fn (array $hit): bool => $hit['uri'] === "/{$mode}/v1/batch" && \is_array($hit['body']) && ($hit['body']['batch'] ?? []) !== []);
         self::assertCount(2, $events);
         foreach (self::hits() as $hit) {
-            self::assertSame($hit['uri'] === "/{$mode}/v1/logs" ? 'tsl_sk_test' : 'tsl_sk_test', $hit['key']);
+            self::assertSame('Bearer tsl_sk_test', $hit['key']);
         }
         $logs = array_values(array_filter(self::hits(), static fn (array $hit): bool => $hit['uri'] === "/{$mode}/v1/logs"));
         self::assertSame('gzip', $logs[0]['encoding']);

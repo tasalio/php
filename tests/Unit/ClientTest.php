@@ -56,7 +56,7 @@ final class ClientTest extends TestCase
         self::assertSame([['reason' => 'deduplicated', 'category' => 'error', 'quantity' => 1]], $report['discarded'] ?? null);
     }
 
-    public function testEveryRequestSaysWhichSdkSentItInUserAgent(): void
+    public function testEveryRequestSaysWhichSdkSentItAndOnlyIngestRequestsCarryTheKeyAsABearerToken(): void
     {
         $transport = new RecordingTransport();
         $client = $this->client($transport);
@@ -70,6 +70,8 @@ final class ClientTest extends TestCase
         self::assertSame(['/v1/check-ins/nightly', '/v1/errors', '/v1/batch', '/v1/logs', '/v1/traces'], array_column($transport->requests, 'path'));
         foreach ($transport->requests as $request) {
             self::assertSame('tasalio-php/'.Version::VERSION, $request['headers']['user-agent'] ?? null);
+            self::assertSame($request['path'] === '/v1/check-ins/nightly' ? null : 'Bearer tsl_sk_unit', $request['headers']['authorization'] ?? null);
+            self::assertArrayNotHasKey('x-tasalio-key', $request['headers']);
         }
     }
 

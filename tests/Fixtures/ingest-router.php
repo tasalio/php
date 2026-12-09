@@ -18,7 +18,7 @@ $body = $encoding === 'gzip' ? gzdecode($raw) : $raw;
 if (is_string($log) && $log !== '') {
     file_put_contents($log, json_encode([
         'uri' => $uri,
-        'key' => $_SERVER['HTTP_X_TASALIO_KEY'] ?? null,
+        'key' => $_SERVER['HTTP_AUTHORIZATION'] ?? null,
         'encoding' => $encoding,
         'agent' => $_SERVER['HTTP_USER_AGENT'] ?? null,
         'expect' => $_SERVER['HTTP_EXPECT'] ?? null,
