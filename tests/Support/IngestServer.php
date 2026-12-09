@@ -27,8 +27,14 @@ trait IngestServer
         $env['TASALIO_TEST_LOG'] = self::$log;
         // Several workers, so a stalled request does not hold up the next test's.
         $env['PHP_CLI_SERVER_WORKERS'] = '4';
+        $command = [\PHP_BINARY, '-S', '127.0.0.1:'.self::$port, __DIR__.'/../Fixtures/ingest-router.php'];
+        if (\PHP_OS_FAMILY !== 'Windows') {
+            // The server's workers are its children and outlive it, so it runs in a process group of
+            // its own, which one signal stops whole.
+            $command = [\PHP_BINARY, '-r', 'posix_setsid(); proc_close(proc_open(array_slice($argv, 1), [], $pipes));', '--', ...$command];
+        }
         $server = proc_open(
-            [\PHP_BINARY, '-S', '127.0.0.1:'.self::$port, __DIR__.'/../Fixtures/ingest-router.php'],
+            $command,
             [0 => ['file', self::NULL, 'r'], 1 => ['file', self::NULL, 'w'], 2 => ['file', self::NULL, 'w']],
             $pipes,
             null,
@@ -53,12 +59,11 @@ trait IngestServer
     public static function tearDownAfterClass(): void
     {
         if (\is_resource(self::$server)) {
-            // The built-in server's workers are children of the process proc_open started, and outlive
-            // it when only the parent is stopped.
-            if (\PHP_OS_FAMILY !== 'Windows') {
-                exec('pkill -TERM -P '.(int) proc_get_status(self::$server)['pid'].' 2>/dev/null');
+            if (\PHP_OS_FAMILY === 'Windows') {
+                proc_terminate(self::$server);
+            } else {
+                posix_kill(-proc_get_status(self::$server)['pid'], 15);
             }
-            proc_terminate(self::$server);
             proc_close(self::$server);
         }
         if (is_file(self::$log)) {
