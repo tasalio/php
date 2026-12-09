@@ -6,8 +6,10 @@ namespace Tasalio\Tests\Integration;
 
 use Monolog\Logger;
 use PHPUnit\Framework\TestCase;
+use Symfony\Bundle\FrameworkBundle\Console\Application;
 use Symfony\Bundle\FrameworkBundle\FrameworkBundle;
 use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
+use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\DependencyInjection\Compiler\CompilerPassInterface;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
@@ -133,6 +135,15 @@ final class SymfonyTest extends TestCase
             }
         }
         self::assertSame([$errors[0]['trace_id'] ?? null], $traces, 'the line Messenger logs about the failure is not on the message\'s trace');
+    }
+
+    public function testTheTestCommandReadsTheKeyTheBundleWasGiven(): void
+    {
+        self::assertFalse(getenv('TASALIO_KEY'));
+        $tester = new CommandTester((new Application($this->kernel))->find('tasalio:test'));
+
+        self::assertSame(0, $tester->execute([]), $tester->getDisplay());
+        self::assertSame(['ok   error accepted', 'ok   event accepted', 'ok   log   accepted', 'ok   span  accepted'], explode("\n", trim($tester->getDisplay())));
     }
 
     public function testResetEndsAndSendsWhatIsStillOpen(): void

@@ -967,6 +967,14 @@ final class Client
     }
 
     /**
+     * @internal what `tasalio:test` reads to say whether anything is sent, and why not
+     */
+    public function options(): Options
+    {
+        return $this->o;
+    }
+
+    /**
      * Report uncaught exceptions, PHP warnings and fatal errors, for this client and every other client
      * that asks. Opt-in (or `captureErrors`), because installing a handler changes what the process
      * does: the handlers that were there before still run, and a crash still ends the script with the

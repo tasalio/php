@@ -27,8 +27,7 @@ final class TestCommand extends Command
 
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        $key = $_SERVER['TASALIO_KEY'] ?? $_ENV['TASALIO_KEY'] ?? getenv('TASALIO_KEY');
-        $results = SelfTest::run($this->client, \is_string($key) ? $key : '');
+        $results = SelfTest::run($this->client);
         if ($input->getOption('json') === true) {
             $output->writeln((string) json_encode($results, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE));
         } else {
