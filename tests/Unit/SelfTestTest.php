@@ -76,11 +76,14 @@ final class SelfTestTest extends TestCase
         );
     }
 
-    public function testTheTestSpanIsSentWhateverTheSampleRate(): void
+    public function testNoSampleRateKeepsATestSignalBack(): void
     {
         $transport = new RecordingTransport();
 
-        self::assertSame('ok span accepted', self::lines(['key' => 'tsl_sk_unit', 'transport' => $transport, 'tracesSampleRate' => 0.0])[3]);
-        self::assertContains('/v1/traces', array_column($transport->requests, 'path'));
+        self::assertSame(
+            ['ok error accepted', 'ok event accepted', 'ok log accepted', 'ok span accepted'],
+            self::lines(['key' => 'tsl_sk_unit', 'transport' => $transport, 'errorSampleRate' => 0.0, 'eventSampleRate' => 0.0, 'tracesSampleRate' => 0.0]),
+        );
+        self::assertSame(['/v1/errors', '/v1/batch', '/v1/logs', '/v1/traces'], array_column($transport->requests, 'path'));
     }
 }

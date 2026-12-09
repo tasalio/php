@@ -96,6 +96,7 @@ final class Client
     private float $pingsDownUntil = 0.0;
     /** The next scope entered belongs to a unit started inside a running one. */
     private bool $nesting = false;
+    private bool $unsampled = false;
     /** @var array<string, string> the user each device was last linked to by userOf() */
     private array $linked = [];
 
@@ -216,7 +217,7 @@ final class Client
 
                 return;
             }
-            if (!Sampling::sampled($userId ?? $deviceId ?? '', $this->o->eventSampleRate)) {
+            if (!$this->unsampled && !Sampling::sampled($userId ?? $deviceId ?? '', $this->o->eventSampleRate)) {
                 $this->drop('sample_rate', 'event');
 
                 return;
@@ -614,7 +615,7 @@ final class Client
             $scope = $this->scopes->current();
             $trace = $scope->trace();
             // Decided once, at the root, unless the caller decided already.
-            $trace->sampled ??= Sampling::sampled($trace->id, $this->o->tracesSampleRate);
+            $trace->sampled ??= $this->unsampled || Sampling::sampled($trace->id, $this->o->tracesSampleRate);
             $recording = $trace->sampled && $this->o->traces && $this->o->secretKey && $this->o->inert === null && !$this->closed;
             if ($recording && ++$trace->spans > Trace::MAX_SPANS) {
                 $recording = false;
@@ -975,6 +976,19 @@ final class Client
     }
 
     /**
+     * @internal runs $send with no sample rate applied: `tasalio:test` checks the setup, not the rates
+     */
+    public function unsampled(callable $send): void
+    {
+        $this->unsampled = true;
+        try {
+            $send();
+        } finally {
+            $this->unsampled = false;
+        }
+    }
+
+    /**
      * Report uncaught exceptions, PHP warnings and fatal errors, for this client and every other client
      * that asks. Opt-in (or `captureErrors`), because installing a handler changes what the process
      * does: the handlers that were there before still run, and a crash still ends the script with the
@@ -1283,7 +1297,7 @@ final class Client
 
             return '';
         }
-        if ($this->o->errorSampleRate < 1 && random_int(0, (1 << 53) - 1) / (1 << 53) >= $this->o->errorSampleRate) {
+        if (!$this->unsampled && $this->o->errorSampleRate < 1 && random_int(0, (1 << 53) - 1) / (1 << 53) >= $this->o->errorSampleRate) {
             $this->drop('sample_rate', 'error');
 
             return '';
