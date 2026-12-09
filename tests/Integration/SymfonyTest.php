@@ -146,6 +146,26 @@ final class SymfonyTest extends TestCase
         self::assertSame(['ok   error accepted', 'ok   event accepted', 'ok   log   accepted', 'ok   span  accepted'], Wire::lines($tester->getDisplay()));
     }
 
+    public function testTheEnvironmentIsTasalioEnvironmentAndOtherwiseTheKernels(): void
+    {
+        $sent = function (): mixed {
+            $request = Request::create('/orders/2');
+            $this->kernel->terminate($request, $this->kernel->handle($request));
+
+            return $this->transport->records('/v1/errors', 'errors')[0]['environment'] ?? null;
+        };
+        self::assertSame('dev', $sent());
+
+        $this->tearDown();
+        $_SERVER['TASALIO_ENVIRONMENT'] = 'staging';
+        try {
+            $this->setUp();
+            self::assertSame('staging', $sent());
+        } finally {
+            unset($_SERVER['TASALIO_ENVIRONMENT']);
+        }
+    }
+
     public function testResetEndsAndSendsWhatIsStillOpen(): void
     {
         $subscriber = $this->kernel->getContainer()->get('test.subscriber');
