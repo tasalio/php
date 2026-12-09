@@ -22,7 +22,7 @@ final class CurlTransportTest extends TestCase
     public function testSendsTheBodyAndHeadersAndReadsTheAnswer(): void
     {
         $body = (string) gzencode('{"batch":[{"name":"sent"}]}');
-        $response = (new CurlTransport())->send(self::url('ok'), ['Content-Type' => 'application/json', 'X-Tasalio-Key' => 'tsl_sk_curl', 'Content-Encoding' => 'gzip'], $body, 2000);
+        $response = (new CurlTransport())->send(self::url('ok'), ['Content-Type' => 'application/json', 'Authorization' => 'Bearer tsl_sk_curl', 'Content-Encoding' => 'gzip'], $body, 2000);
 
         self::assertSame(202, $response->status);
         self::assertSame('{"received":1,"rejected":0,"errors":[]}', $response->body);
@@ -30,7 +30,7 @@ final class CurlTransportTest extends TestCase
 
         $hits = self::hits();
         self::assertCount(1, $hits);
-        self::assertSame('tsl_sk_curl', $hits[0]['key']);
+        self::assertSame('Bearer tsl_sk_curl', $hits[0]['key']);
         self::assertSame('gzip', $hits[0]['encoding']);
         self::assertSame(['batch' => [['name' => 'sent']]], $hits[0]['body']);
         // No "Expect: 100-continue" round trip before the body.
@@ -39,7 +39,7 @@ final class CurlTransportTest extends TestCase
 
     public function testNeverFollowsARedirect(): void
     {
-        $response = (new CurlTransport())->send(self::url('redirect'), ['X-Tasalio-Key' => 'tsl_sk_curl'], '{"batch":[]}', 2000);
+        $response = (new CurlTransport())->send(self::url('redirect'), ['Authorization' => 'Bearer tsl_sk_curl'], '{"batch":[]}', 2000);
 
         self::assertSame(307, $response->status);
         self::assertSame('/target/v1/batch', $response->header('location'));

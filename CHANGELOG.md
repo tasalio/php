@@ -1,11 +1,12 @@
 # Changelog
 
-## 0.3.1
+## 0.4.0
 
-Implements SDK spec 1.3.0.
+Implements SDK spec 1.4.0.
 
 ### Behaviour
 
+- The key goes as `Authorization: Bearer <key>` on every request to ingest; `X-Tasalio-Key` is no longer sent. Heartbeat pings still carry no key.
 - An error's request headers are only `accept`, `accept-language`, `content-length`, `content-type`, `host`, `referer` and `user-agent`. `x-request-id`, `x-forwarded-proto` and every other header are left out. With `sendDefaultPii` every header is sent, but one whose name holds `auth`, `token`, `secret`, `key`, `signature`, `cookie` or another sensitive term, or matches `redactedKeys`, reads `[Filtered]`.
 - An error's request URL and a request span's `url.path` are the route template, `/orders/{id}`, or else the path with ids, emails and tokens as `*` and no query. The query is no longer sent with `sendDefaultPii`.
 - `referer` and the `url.full` of Laravel and Symfony HTTP client spans lose their userinfo, query and fragment, with the path reduced the same way.

@@ -488,7 +488,7 @@ final class Dispatcher
         if ($deadline !== null) {
             $timeout = (int) max(1, min($timeout, floor(($deadline - microtime(true)) * 1000)));
         }
-        $headers = ['Content-Type' => 'application/json', 'X-Tasalio-Key' => $this->key, 'User-Agent' => Version::LIB.'/'.Version::VERSION];
+        $headers = ['Content-Type' => 'application/json', 'Authorization' => 'Bearer '.$this->key, 'User-Agent' => Version::LIB.'/'.Version::VERSION];
         if ($gzip && \strlen($body) >= self::GZIP_THRESHOLD_BYTES && \function_exists('gzencode')) {
             $compressed = gzencode($body, 6);
             if (\is_string($compressed)) {

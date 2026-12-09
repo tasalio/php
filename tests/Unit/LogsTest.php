@@ -54,9 +54,9 @@ final class LogsTest extends TestCase
         self::assertTrue($client->flush());
 
         self::assertSame(['/v1/batch', '/v1/logs'], array_column($transport->requests, 'path'));
-        self::assertSame('tsl_sk_test', $transport->requests[0]['headers']['x-tasalio-key'] ?? null);
+        self::assertSame('Bearer tsl_sk_test', $transport->requests[0]['headers']['authorization'] ?? null);
         $request = $transport->requests[1];
-        self::assertSame('tsl_sk_test', $request['headers']['x-tasalio-key'] ?? null);
+        self::assertSame('Bearer tsl_sk_test', $request['headers']['authorization'] ?? null);
         self::assertSame('application/json', $request['headers']['content-type'] ?? null);
         self::assertSame(['resourceLogs'], array_keys($request['body']));
 
@@ -219,7 +219,7 @@ final class LogsTest extends TestCase
         $client->log('info', 'line');
         self::assertTrue($client->flush());
 
-        self::assertSame('tsl_sk_env', $transport->requests[0]['headers']['x-tasalio-key'] ?? null);
+        self::assertSame('Bearer tsl_sk_env', $transport->requests[0]['headers']['authorization'] ?? null);
         self::assertSame(['stringValue' => 'billing'], self::attributes(self::at($transport->requests[0]['body'], 'resourceLogs', 0, 'resource'))['service.name']);
         putenv('TASALIO_KEY');
         putenv('OTEL_SERVICE_NAME');
