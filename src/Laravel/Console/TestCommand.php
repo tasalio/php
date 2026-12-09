@@ -22,10 +22,12 @@ final class TestCommand extends Command
             $this->line((string) json_encode($results, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE));
         } else {
             foreach ($results as $result) {
-                $this->line(($result['ok'] ? '<info>ok</info>   ' : '<error>fail</error> ').str_pad($result['signal'], 6).$result['detail']);
+                $this->line(match ($result['ok']) {
+                    true => '<info>ok</info>   ', false => '<error>fail</error> ', null => '<comment>off</comment>  '
+                }.str_pad($result['signal'], 6).$result['detail']);
             }
         }
 
-        return array_filter($results, static fn (array $r): bool => !$r['ok']) === [] ? self::SUCCESS : self::FAILURE;
+        return \in_array(false, array_column($results, 'ok'), true) ? self::FAILURE : self::SUCCESS;
     }
 }

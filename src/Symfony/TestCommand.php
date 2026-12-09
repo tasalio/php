@@ -32,10 +32,12 @@ final class TestCommand extends Command
             $output->writeln((string) json_encode($results, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE));
         } else {
             foreach ($results as $result) {
-                $output->writeln(($result['ok'] ? '<info>ok</info>   ' : '<error>fail</error> ').str_pad($result['signal'], 6).$result['detail']);
+                $output->writeln(match ($result['ok']) {
+                    true => '<info>ok</info>   ', false => '<error>fail</error> ', null => '<comment>off</comment>  '
+                }.str_pad($result['signal'], 6).$result['detail']);
             }
         }
 
-        return array_filter($results, static fn (array $r): bool => !$r['ok']) === [] ? Command::SUCCESS : Command::FAILURE;
+        return \in_array(false, array_column($results, 'ok'), true) ? Command::FAILURE : Command::SUCCESS;
     }
 }
