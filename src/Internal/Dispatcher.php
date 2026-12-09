@@ -362,7 +362,7 @@ final class Dispatcher
                         if ($decision->code === 'redirect') {
                             $this->logger->error("the ingest host answered with a redirect ({$delivery['status']}); it was not followed, and nothing more will be sent from this client. Point host at the ingest URL itself");
                         } else {
-                            $this->logger->error("the write key was refused ({$decision->code}); nothing more will be sent");
+                            $this->logger->error("the key was refused ({$decision->code}); nothing more will be sent");
                             // A refused key will never work, so its queue can never be delivered.
                             $this->abandon('send_error');
                         }

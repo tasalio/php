@@ -1379,7 +1379,7 @@ final class Client
         }
         $device = $scope->deviceId();
         if ($id !== null && $device !== null && ($this->linked[$device] ?? null) !== $id && !$this->closed && $this->o->inert === null) {
-            // ponytail: forgets every link at 1000 devices; a repeated identify costs one record, the server keeps the first link.
+            // Every link is forgotten at 1000 devices: a repeated identify costs one record, and the server keeps the first link.
             if (\count($this->linked) >= 1000) {
                 $this->linked = [];
             }
