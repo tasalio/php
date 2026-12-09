@@ -341,11 +341,13 @@ final class TasalioServiceProvider extends ServiceProvider
                 return $promise;
             }
 
-            return $promise->then(static function (ResponseInterface $response) use ($span, $client): ResponseInterface {
+            return $promise->then(static function (mixed $response) use ($span, $client): mixed {
                 $client->guard(static function () use ($span, $response): void {
-                    $span->setAttribute('http.response.status_code', $response->getStatusCode());
-                    if ($response->getStatusCode() >= 500) {
-                        $span->setError('HTTP '.$response->getStatusCode());
+                    if ($response instanceof ResponseInterface) {
+                        $span->setAttribute('http.response.status_code', $response->getStatusCode());
+                        if ($response->getStatusCode() >= 500) {
+                            $span->setError('HTTP '.$response->getStatusCode());
+                        }
                     }
                     $span->end();
                 });

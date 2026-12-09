@@ -54,7 +54,7 @@ final class TasalioBundle extends AbstractBundle
             return;
         }
         foreach ($builder->getExtensionConfig('tasalio') as $config) {
-            if (($config['log_level'] ?? null) === false) {
+            if (\is_array($config) && ($config['log_level'] ?? null) === false) {
                 return;
             }
         }
