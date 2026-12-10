@@ -108,6 +108,22 @@ for ($i = 0; $i < 1000; ++$i) {
 }
 $client->flush();
 
+// The same 1,000 events over cURL, to a server that says how many connections it was opened.
+$server = proc_open([PHP_BINARY, __DIR__.'/../Fixtures/raw-server.php', 'keep-alive'], [1 => ['pipe', 'w']], $pipes);
+$client = new Client(['host' => 'http://127.0.0.1:'.trim((string) fgets($pipes[1])), 'flushAt' => 100] + array_diff_key($options, ['transport' => 0]));
+for ($i = 0; $i < 1000; ++$i) {
+    $client->track('sent', ['i' => $i]);
+}
+$sent = $client->flush();
+if (is_resource($server)) {
+    proc_terminate($server);
+}
+$connections = substr_count((string) stream_get_contents($pipes[1]), 'opened');
+if (!$sent || $connections === 0) {
+    fwrite(STDERR, "the events did not reach the local server, so its connections cannot be counted\n");
+    exit(2);
+}
+
 // name => [measured, budget, unit, a counter (deterministic) or a timing]
 $results = [
     'track' => [$track['p50'], 10, 'µs', false],
@@ -120,6 +136,7 @@ $results = [
     'sending, per record' => [$sending, 5, 'µs', false],
     'the queue at 1,000 records of 1 KiB' => [$queue, 2 * 1024 * 1024, 'B', true],
     'requests per 1,000 events' => [$accept->requests, 10, '', true],
+    'connections opened for them' => [$connections, 1, '', true],
 ];
 
 if (isset($flags['--json'])) {

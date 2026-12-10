@@ -154,6 +154,7 @@ Measured with `php tests/Benchmark/bench.php` (PHP 8.5, sending to a stub that a
 | Sending, per record | 3 µs | 5 µs |
 | 1,000 queued records of 1 KiB | 1.1 MiB | 2 MiB |
 | Requests per 1,000 events in a worker | 10 | |
+| Connections opened for them | 1 | 1 |
 | Memory held while `track()` runs | 7.6 KiB | 4 KiB |
 | Memory held while a request's middleware runs | 14 KiB | 8 KiB |
 
