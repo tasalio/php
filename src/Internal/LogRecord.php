@@ -34,6 +34,8 @@ final class LogRecord
 
     /** A record's own ids, though "session" is a sensitive word. */
     private const IDENTITY = ['user.id', 'device.id', 'session.id'];
+    /** A span's URLs and paths, reduced whoever set them (spec section 19.5). */
+    private const SPAN_URLS = ['url.full' => [Privacy::class, 'url'], 'http.url' => [Privacy::class, 'url'], 'url.path' => [Privacy::class, 'path'], 'http.target' => [Privacy::class, 'path']];
     private const MAX_STATUS_BYTES = 1024;
     private const MAX_NODES = 1000;
     private const MAX_PLACEHOLDERS = 128;
@@ -77,8 +79,17 @@ final class LogRecord
      *
      * @return array<array-key, mixed>
      */
-    public function finish(array $record): array
+    public function finish(array $record, bool $span = false): array
     {
+        if ($span && \is_array($record['attributes'] ?? null)) {
+            foreach ($record['attributes'] as $i => $pair) {
+                $reduce = \is_array($pair) && \is_string($pair['key'] ?? null) ? self::SPAN_URLS[$pair['key']] ?? null : null;
+                if ($reduce !== null && \is_array($pair['value'] ?? null) && \is_string($pair['value']['stringValue'] ?? null)) {
+                    $pair['value']['stringValue'] = $reduce($pair['value']['stringValue']);
+                    $record['attributes'][$i] = $pair;
+                }
+            }
+        }
         if (\is_array($record['body'] ?? null) && \is_string($record['body']['stringValue'] ?? null)) {
             $record['body']['stringValue'] = $this->redactor->text($record['body']['stringValue'], self::MAX_BODY_BYTES);
         }

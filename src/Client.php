@@ -1414,7 +1414,7 @@ final class Client
             ], static fn (mixed $v): bool => $v !== null);
 
             $hooked = $this->hooked($this->o->beforeSendSpan, $record);
-            if ($hooked['value'] === null || !\is_array($hooked['value']) || !$this->dispatcher->push($this->dispatcher->spans, 'span', $this->logRecords->finish($hooked['value']))) {
+            if ($hooked['value'] === null || !\is_array($hooked['value']) || !$this->dispatcher->push($this->dispatcher->spans, 'span', $this->logRecords->finish($hooked['value'], span: true))) {
                 $this->drop($hooked['value'] === null ? 'before_send' : 'invalid', 'span');
 
                 return;

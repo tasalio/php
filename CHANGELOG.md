@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1 (unreleased)
+
+### Fixed
+
+- A span's `url.full` and `http.url` are reduced as URLs and its `url.path` and `http.target` as paths after `beforeSendSpan` (spec 1.5.1, section 19.5): token-like segments, the query and the fragment never leave, whoever set the attribute. `url.query` passes the value patterns.
+
 ## 0.5.0
 
 Implements SDK spec 1.5.0.
