@@ -182,6 +182,7 @@ final class TasalioServiceProvider extends ServiceProvider
             'host' => $get('host'),
             'enabled' => $enabled === null || $enabled === '' ? $config->get('app.env') !== 'testing' : filter_var($enabled, \FILTER_VALIDATE_BOOL),
             'environment' => $get('environment') ?? $config->get('app.env'),
+            'heartbeats' => \in_array($get('heartbeats'), [null, ''], true) ? null : filter_var($get('heartbeats'), \FILTER_VALIDATE_BOOL),
             'release' => $get('release'),
             'service' => $get('service') ?? $config->get('app.name'),
             'proxy' => $get('proxy'),

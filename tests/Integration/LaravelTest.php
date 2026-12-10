@@ -99,7 +99,7 @@ final class LaravelTest extends TestCase
             ->withProviders([TasalioServiceProvider::class])
             ->create();
         $this->app->beforeBootstrapping(RegisterProviders::class, static function (Application $app) use ($transport): void {
-            $app->make(Repository::class)->set('tasalio', ['key' => 'tsl_sk_laravel', 'enabled' => true, 'options' => ['transport' => $transport, 'autoFlush' => false, 'heartbeats' => true, 'logger' => static function (): void {}]]);
+            $app->make(Repository::class)->set('tasalio', ['key' => 'tsl_sk_laravel', 'enabled' => true, 'heartbeats' => 'true', 'options' => ['transport' => $transport, 'autoFlush' => false, 'logger' => static function (): void {}]]);
             $app->make(Repository::class)->set('database.default', 'sqlite');
             $app->make(Repository::class)->set('database.connections.sqlite.database', ':memory:');
             $app->make(Repository::class)->set('queue.default', 'sync');
