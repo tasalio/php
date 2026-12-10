@@ -342,6 +342,34 @@ final class LaravelTest extends TestCase
         self::assertSame(['ok   error accepted', 'ok   event accepted', 'off  log   the logs option is false', 'ok   span  accepted'], Wire::lines($output->fetch()));
     }
 
+    public function testInstallWithAKeyWritesItWithoutSayingThereIsNone(): void
+    {
+        $this->tearDown();
+        $base = sys_get_temp_dir().'/tasalio-install-'.getmypid();
+        @mkdir($base.'/bootstrap/cache', 0o777, true);
+        @unlink($base.'/.env');
+        $lines = [];
+        $argv = $_SERVER['argv'];
+        $_SERVER['argv'] = ['artisan', 'tasalio:install', '--key=tsl_sk_given'];
+        try {
+            $this->app = Application::configure($base)->withProviders([TasalioServiceProvider::class])->create();
+            $this->app->beforeBootstrapping(RegisterProviders::class, static function (Application $app) use (&$lines): void {
+                $app->make(Repository::class)->set('tasalio', ['enabled' => true, 'options' => ['logger' => static function (string $level, string $message) use (&$lines): void {
+                    $lines[] = $message;
+                }]]);
+            });
+            $console = $this->app->make(ConsoleKernel::class);
+            $console->bootstrap();
+
+            self::assertSame(0, $console->call('tasalio:install', ['--key' => 'tsl_sk_given'], new BufferedOutput()));
+        } finally {
+            $_SERVER['argv'] = $argv;
+        }
+
+        self::assertSame([], array_filter($lines, static fn (string $line): bool => str_contains($line, 'no key')));
+        self::assertStringContainsString("TASALIO_KEY=tsl_sk_given\n", (string) file_get_contents($base.'/.env'));
+    }
+
     public function testATickBetweenRequestsGetsAFreshScope(): void
     {
         $client = $this->app->make(Client::class);

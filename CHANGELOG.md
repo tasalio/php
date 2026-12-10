@@ -5,6 +5,7 @@
 ### Fixed
 
 - A span's `url.full` and `http.url` are reduced as URLs and its `url.path` and `http.target` as paths after `beforeSendSpan` (spec 1.5.1, section 19.5): token-like segments, the query and the fragment never leave, whoever set the attribute. `url.query` passes the value patterns.
+- Laravel: `php artisan tasalio:install --key=…` no longer says there is no key and nothing will be sent just before it writes the key; the client is off while the command runs.
 
 ## 0.5.0
 

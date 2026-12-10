@@ -21,6 +21,7 @@ use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Contracts\Http\Kernel as HttpKernel;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Foundation\Application as Foundation;
 use Illuminate\Foundation\Exceptions\Handler;
 use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Log\Context\Repository as Context;
@@ -181,7 +182,8 @@ final class TasalioServiceProvider extends ServiceProvider
         $options = [
             'key' => $get('key'),
             'host' => $get('host'),
-            'enabled' => $enabled === null || $enabled === '' ? $config->get('app.env') !== 'testing' : filter_var($enabled, \FILTER_VALIDATE_BOOL),
+            // tasalio:install is what sets the key, so the client it runs beside has none to report missing and nothing to send.
+            'enabled' => !($this->app instanceof Foundation && $this->app->runningConsoleCommand('tasalio:install')) && ($enabled === null || $enabled === '' ? $config->get('app.env') !== 'testing' : filter_var($enabled, \FILTER_VALIDATE_BOOL)),
             'environment' => $get('environment') ?? $config->get('app.env'),
             'heartbeats' => match (true) {
                 \in_array($get('heartbeats'), [null, ''], true) => null,
