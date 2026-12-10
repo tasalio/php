@@ -230,6 +230,26 @@ final class Normalizer
     }
 
     /**
+     * For flat maps that are not normalised: traits and span attributes.
+     *
+     * @template T
+     *
+     * @param array<string, T> $values
+     *
+     * @return array<string, T|string>
+     */
+    public function redact(array $values): array
+    {
+        foreach ($values as $key => $value) {
+            if (self::isSensitiveKey($key, $this->redactedKeys)) {
+                $values[$key] = self::REDACTED;
+            }
+        }
+
+        return $values;
+    }
+
+    /**
      * @param list<string> $extra
      */
     public static function isSensitiveKey(string $key, array $extra = []): bool
@@ -296,7 +316,7 @@ final class Normalizer
      *
      * @return array<string, string>
      */
-    public static function tags(array $tags, ?callable $onDrop = null): array
+    public function tags(array $tags, ?callable $onDrop = null): array
     {
         $out = [];
         $count = 0;
@@ -312,7 +332,7 @@ final class Normalizer
             if ($text === null) {
                 continue;
             }
-            $out[Bytes::truncate($key, Limits::MAX_TAG_KEY_BYTES)] = self::isSensitiveKey($key) ? self::REDACTED : Bytes::truncate($text, Limits::MAX_TAG_VALUE_BYTES);
+            $out[Bytes::truncate($key, Limits::MAX_TAG_KEY_BYTES)] = self::isSensitiveKey($key, $this->redactedKeys) ? self::REDACTED : Bytes::truncate($text, Limits::MAX_TAG_VALUE_BYTES);
             ++$count;
         }
 

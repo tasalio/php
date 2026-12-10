@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+### Fixed
+
+- `redactedKeys` and the built-in key list now filter traits and span attributes, and `redactedKeys` filters tags. Properties, context, breadcrumb data and log attributes already were.
+
 ## 0.4.0
 
 Implements SDK spec 1.4.0.

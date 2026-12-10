@@ -9,6 +9,7 @@ use Tasalio\Client;
 use Tasalio\Internal\ExceptionBuilder;
 use Tasalio\Tests\Support\RecordingTransport;
 use Tasalio\Tests\Support\StallingTransport;
+use Tasalio\Tests\Support\Wire;
 use Tasalio\Version;
 
 /**
@@ -286,5 +287,34 @@ final class ClientTest extends TestCase
     private static function failWithCause(): never
     {
         throw new \RuntimeException('outer', 0, new \LogicException('inner'));
+    }
+
+    public function testRedactedKeysFilterEverySurface(): void
+    {
+        $transport = new RecordingTransport();
+        $client = $this->client($transport, ['redactedKeys' => ['account number'], 'tracesSampleRate' => 1.0]);
+        $client->identify('42', ['plan' => 'pro', 'api_token' => 'tok-1', 'account_number' => 'A1'], ['accountNumber' => 'A2']);
+        $client->track('paid', ['account_number' => 'A3']);
+        $client->setTags(['account_number' => 'A4', 'plan' => 'pro']);
+        $client->setContext('billing', ['account_number' => 'A5']);
+        $client->addBreadcrumb(['message' => 'charged', 'data' => ['account_number' => 'A6']]);
+        $client->captureMessage('declined');
+        $client->openSpan('charge', ['attributes' => ['api_token' => 'tok-2', 'account_number' => 'A7', 'plan' => 'pro']])->end();
+        $client->log('info', 'charged', ['account_number' => 'A8']);
+        $client->flush();
+
+        $identify = $transport->records('/v1/batch', 'identify')[0] ?? null;
+        self::assertSame(['plan' => 'pro', 'api_token' => '[Filtered]', 'account_number' => '[Filtered]'], Wire::get($identify, '$set'));
+        self::assertSame(['accountNumber' => '[Filtered]'], Wire::get($identify, '$set_once'));
+        self::assertSame('[Filtered]', Wire::get($transport->records('/v1/batch', 'batch'), 0, 'payload', 'account_number'));
+        $error = $transport->records('/v1/errors', 'errors')[0] ?? null;
+        self::assertSame(['account_number' => '[Filtered]', 'plan' => 'pro'], Wire::get($error, 'tags'));
+        self::assertSame('[Filtered]', Wire::get($error, 'context', 'billing', 'account_number'));
+        self::assertSame('[Filtered]', Wire::get($error, 'breadcrumbs', 0, 'data', 'account_number'));
+        $span = $transport->spans()[0] ?? null;
+        self::assertSame('[Filtered]', Wire::attribute($span, 'api_token'));
+        self::assertSame('[Filtered]', Wire::attribute($span, 'account_number'));
+        self::assertSame('pro', Wire::attribute($span, 'plan'));
+        self::assertSame('[Filtered]', Wire::attribute(Wire::get($transport->records('/v1/logs', 'resourceLogs'), 0, 'scopeLogs', 0, 'logRecords', 0), 'account_number'));
     }
 }

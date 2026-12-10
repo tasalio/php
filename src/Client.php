@@ -294,6 +294,8 @@ final class Client
                 return;
             }
             $parsed = Traits::parse(['$set' => $set, '$set_once' => $setOnce, '$unset' => $options['unset'] ?? null]);
+            $parsed['set'] = $this->normalizer->redact($parsed['set']);
+            $parsed['setOnce'] = $this->normalizer->redact($parsed['setOnce']);
             foreach ($parsed['drops'] as $drop) {
                 $this->logger->warn("trait \"{$drop['key']}\" was dropped ({$drop['code']})");
             }
@@ -1202,7 +1204,7 @@ final class Client
                 return;
             }
             $attributes = [];
-            foreach ($span->attributes() + $this->identity() as $key => $value) {
+            foreach ($this->normalizer->redact($span->attributes()) + $this->identity() as $key => $value) {
                 $attributes[] = ['key' => $key, 'value' => LogRecord::attribute($key, $value)];
             }
             $status = $span->isError() ? ['code' => 2, 'message' => Bytes::truncate(Scrub::capped($span->errorMessage(), 1024), 1024)] : ['code' => 0];
@@ -1317,7 +1319,7 @@ final class Client
             'trace_id' => $trace['trace_id'],
         ];
         $event += array_filter(['span_id' => $trace['span_id'], 'user_id' => $userId, 'device_id' => $deviceId, 'session_id' => $sessionId, 'release' => $this->o->release ?: null], static fn (?string $v): bool => $v !== null);
-        $tags = Normalizer::tags(array_replace($scope->tags(), \is_array($hint['tags'] ?? null) ? $hint['tags'] : []), fn (string $key) => $this->logger->warn("tag \"{$key}\" dropped: at most ".Limits::MAX_TAGS.' tags'));
+        $tags = $this->normalizer->tags(array_replace($scope->tags(), \is_array($hint['tags'] ?? null) ? $hint['tags'] : []), fn (string $key) => $this->logger->warn("tag \"{$key}\" dropped: at most ".Limits::MAX_TAGS.' tags'));
         if ($tags !== []) {
             $event['tags'] = $tags;
         }
@@ -1658,7 +1660,7 @@ final class Client
             $event['context'] = $this->normalizer->normalize($event['context']);
         }
         if (\is_array($event['tags'] ?? null)) {
-            $event['tags'] = Normalizer::tags($event['tags']);
+            $event['tags'] = $this->normalizer->tags($event['tags']);
         }
 
         return $event;

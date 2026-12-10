@@ -77,7 +77,7 @@ final class NormalizerTest extends TestCase
         $out = (new Normalizer())->normalize(['a' => $throws, 'b' => ['c' => $text], 'd' => 1]);
 
         self::assertSame(['a' => Normalizer::UNREADABLE, 'b' => ['c' => Normalizer::UNREADABLE], 'd' => 1], $out);
-        self::assertSame(['plan' => 'pro'], Normalizer::tags(['bad' => $text, 'worse' => [], 'plan' => 'pro']));
+        self::assertSame(['plan' => 'pro'], (new Normalizer())->tags(['bad' => $text, 'worse' => [], 'plan' => 'pro']));
     }
 
     public function testOneCallVisitsABoundedNumberOfValues(): void
