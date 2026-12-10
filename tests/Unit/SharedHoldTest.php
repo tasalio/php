@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tasalio\Tests\Unit;
 
+use PHPUnit\Framework\Attributes\RequiresPhpExtension;
+use PHPUnit\Framework\Attributes\RequiresSetting;
 use PHPUnit\Framework\TestCase;
 use Tasalio\Internal\Dispatcher;
 use Tasalio\Internal\Logger;
@@ -85,6 +87,22 @@ final class SharedHoldTest extends TestCase
         self::assertSame([], $hold->read());
         self::assertSame([], (new SharedHold('https://in.example', 'tsl_sk_one', $this->directory.\DIRECTORY_SEPARATOR.'gone'))->read());
         (new SharedHold('https://in.example', 'tsl_sk_one', $this->directory.\DIRECTORY_SEPARATOR.'gone'))->write(['event' => [60.0, 1]]);
+    }
+
+    #[RequiresPhpExtension('apcu')]
+    #[RequiresSetting('apc.enable_cli', '1')]
+    public function testTheHoldIsKeptInApcuWhenItIsOn(): void
+    {
+        $key = 'tsl_sk_'.bin2hex(random_bytes(6));
+        $files = glob(sys_get_temp_dir().\DIRECTORY_SEPARATOR.'tasalio-hold-*');
+        $hold = new SharedHold('https://in.example', $key);
+        $hold->write(['event' => [60.0, 3]]);
+
+        self::assertSame(3, (new SharedHold('https://in.example', $key))->read()['event'][1] ?? null);
+        self::assertSame([], (new SharedHold('https://in.example', $key.'x'))->read());
+        self::assertSame($files, glob(sys_get_temp_dir().\DIRECTORY_SEPARATOR.'tasalio-hold-*'), 'a file was written beside APCu');
+        $hold->clear(['event']);
+        self::assertSame([], (new SharedHold('https://in.example', $key))->read());
     }
 
     /** One request's worth: a dispatcher that queues an event and flushes. */

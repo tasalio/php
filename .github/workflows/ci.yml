@@ -31,7 +31,8 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: curl, zlib, fileinfo, mbstring, pdo_sqlite${{ matrix.os == 'ubuntu-latest' && ', pcntl, posix' || '' }}
+          extensions: curl, zlib, fileinfo, mbstring, pdo_sqlite, apcu${{ matrix.os == 'ubuntu-latest' && ', pcntl, posix' || '' }}
+          ini-values: apc.enable_cli=1
           coverage: none
       - if: matrix.symfony
         run: |
@@ -60,6 +61,29 @@ jobs:
       - run: composer update --no-interaction --no-progress --prefer-dist
       - run: vendor/bin/phpstan analyse --memory-limit=1G --no-progress
       - run: vendor/bin/php-cs-fixer fix --dry-run --diff
+
+  bench:
+    name: Overhead against the base branch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: curl, zlib
+          coverage: none
+      - run: composer update --no-interaction --no-progress --prefer-dist
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.base_ref }}
+          path: .base
+      # This branch's workload on the base branch's code: counters fail at its value plus 10%, timings at twice.
+      - if: github.event_name == 'pull_request'
+        run: |
+          composer update --working-dir=.base --no-interaction --no-progress --prefer-dist
+          php tests/Benchmark/bench.php --autoload=.base/vendor/autoload.php --json > base.json
+      - run: php tests/Benchmark/bench.php ${{ github.event_name == 'pull_request' && '--against=base.json' || '' }}
 
   spec:
     runs-on: ubuntu-latest

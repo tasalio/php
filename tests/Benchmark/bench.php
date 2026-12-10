@@ -3,60 +3,139 @@
 declare(strict_types=1);
 
 /*
- * The overhead numbers in the README: `php tests/Benchmark/bench.php`. Sending goes to a transport
- * that answers 202 at once, so what is measured is the SDK's own work, not the network.
+ * What the SDK costs, against the budgets of the spec's performance section. Sending goes to a
+ * transport that answers 202 at once, so what is measured is the SDK's own work, not the network.
+ *
+ *     php tests/Benchmark/bench.php                      the README's table
+ *     php tests/Benchmark/bench.php --json               the same numbers, for --against
+ *     php tests/Benchmark/bench.php --against=base.json  exit 1 when a counter is over the base's
+ *                                                        by 10%, or a timing is twice the base's
+ *     --autoload=<path>                                  measure another checkout's vendor/autoload.php
+ *
+ * PHP counts no allocations, so "held while it runs" is the most memory a call held above where it
+ * began: what it queued, and what it used on the way.
  */
 
 use Tasalio\Client;
 use Tasalio\Transport\Response;
 use Tasalio\Transport\Transport;
 
-require __DIR__.'/../../vendor/autoload.php';
+$flags = [];
+foreach (array_slice(is_array($_SERVER['argv'] ?? null) ? $_SERVER['argv'] : [], 1) as $flag) {
+    [$name, $value] = explode('=', is_string($flag) ? $flag : '', 2) + [1 => ''];
+    $flags[$name] = $value;
+}
+require ($flags['--autoload'] ?? '') ?: __DIR__.'/../../vendor/autoload.php';
 
 $accept = new class implements Transport {
+    public int $requests = 0;
+
     public function send(string $url, array $headers, string $body, int $timeoutMs): Response
     {
+        ++$this->requests;
+
         return new Response(202, [], '{"received":1,"rejected":0,"errors":[]}');
     }
 };
-$options = ['key' => 'tsl_sk_bench', 'transport' => $accept, 'autoFlush' => false, 'logger' => static function (): void {}];
+$options = ['key' => 'tsl_sk_bench', 'environment' => 'production', 'transport' => $accept, 'autoFlush' => false, 'logger' => static function (): void {},
+    'flushAt' => 1000, 'flushIntervalMs' => 600_000, 'maxErrorsPerMinute' => 1_000_000, 'maxEventsPerMinute' => 1_000_000];
 
-$request = static function (?Client $client): void {
-    $client?->startRequest(['method' => 'GET', 'path' => '/orders/7', 'headers' => ['traceparent' => '00-'.str_repeat('a', 32).'-'.str_repeat('b', 16).'-01']]);
-    $client?->setRoute('/orders/{id}');
-    $client?->track('order_viewed', ['id' => 7, 'plan' => 'pro']);
-    $client?->logger()->info('order {id} shown', ['id' => 7]);
-    for ($i = 0; $i < 5; ++$i) {
-        $client?->openSpan('SELECT', ['kind' => 3])->end();
+/**
+ * A call's time in µs, at the median and the 99th percentile, and the most memory it held above
+ * where it began, in bytes, at the median.
+ *
+ * @return array{p50: float, p99: float, bytes: int}
+ */
+$measure = static function (callable $work, int $runs, ?callable $between = null): array {
+    $work(0);
+    $times = $bytes = [];
+    for ($i = 1; $i <= $runs; ++$i) {
+        $before = memory_get_usage();
+        memory_reset_peak_usage();
+        $started = hrtime(true);
+        $work($i);
+        $times[] = (hrtime(true) - $started) / 1000;
+        $bytes[] = memory_get_peak_usage() - $before;
+        if ($between !== null) {
+            $between();
+        }
     }
-    $client?->endRequest(200);
-    $client?->flush();
-};
-$time = static function (callable $work, int $runs): float {
-    $work();
-    $started = hrtime(true);
-    for ($i = 0; $i < $runs; ++$i) {
-        $work();
-    }
+    sort($times);
+    sort($bytes);
+    $middle = intdiv($runs - 1, 2);
 
-    return (hrtime(true) - $started) / $runs / 1000;
+    return ['p50' => $times[$middle], 'p99' => $times[(int) floor(($runs - 1) * 0.99)], 'bytes' => $bytes[$middle]];
 };
 
 $client = new Client($options);
-$without = $time(static fn () => $request(null), 2000);
-$with = $time(static fn () => $request($client), 2000);
-printf("Per request (an event, a log line, 6 spans, sent after): %.0f µs\n", $with - $without);
+$client->startRequest(['method' => 'GET', 'path' => '/orders/7']);
+$track = $measure(static fn () => $client->track('order_viewed', ['id' => 7, 'plan' => 'pro', 'total' => 42.5]), 900);
+$client->flush();
 
-$client = new Client($options + ['maxQueueSize' => 1000, 'flushAt' => 1000]);
-$memory = memory_get_usage();
-$client->startRequest();
-for ($i = 0; $i < 1000; ++$i) {
-    $client->track('queued', ['i' => $i, 'text' => str_repeat('x', 200)]);
-    $client->logger()->info('queued line {i}', ['i' => $i, 'text' => str_repeat('x', 200)]);
-    $client->openSpan('span')->end();
+$errors = $repeats = [];
+for ($i = 0; $i <= 900; ++$i) {
+    $errors[] = new RuntimeException("the order {$i} could not be saved");
+    $repeats[] = new RuntimeException('the order could not be saved');
 }
-printf("Memory held at the queue cap (1,000 events, logs and spans of ~250 B each): %.1f MB\n", (memory_get_usage() - $memory) / 1048576);
+$first = $measure(static fn (int $i) => $client->captureException($errors[$i]), 900)['p50'];
+$repeated = $measure(static fn (int $i) => $client->captureException($repeats[$i]), 900)['p50'];
+$client->flush();
 
+$headers = ['user-agent' => 'Mozilla/5.0 (Macintosh) Safari/605', 'traceparent' => '00-'.str_repeat('a', 32).'-'.str_repeat('b', 16).'-01'];
+$request = $measure(static function () use ($client, $headers): void {
+    $client->startRequest(['method' => 'GET', 'path' => '/orders/7', 'headers' => $headers]);
+    $client->setRoute('/orders/{id}');
+    $client->endRequest(200);
+}, 5000, static fn () => $client->flush());
+
+$client = new Client($options);
+$client->startRequest();
+// Three strings under the 255-byte cut make a record of 1 KiB as it is queued.
+$text = str_repeat('x', 230);
+$memory = memory_get_usage();
+for ($i = 0; $i < 1000; ++$i) {
+    $client->track('queued', ['i' => $i, 'a' => $text, 'b' => $text, 'c' => $text]);
+}
+$queue = memory_get_usage() - $memory;
 $started = hrtime(true);
 $client->flush();
-printf("CPU to encode, gzip and hand over those 3,000 records: %.0f ms\n", (hrtime(true) - $started) / 1e6);
+$sending = (hrtime(true) - $started) / 1000 / 1000;
+
+$client = new Client(['flushAt' => 100] + $options);
+$accept->requests = 0;
+for ($i = 0; $i < 1000; ++$i) {
+    $client->track('sent', ['i' => $i]);
+}
+$client->flush();
+
+// name => [measured, budget, unit, a counter (deterministic) or a timing]
+$results = [
+    'track' => [$track['p50'], 10, 'µs', false],
+    'track, held while it runs' => [$track['bytes'], 4096, 'B', true],
+    'captureException, the first of its kind' => [$first, 100, 'µs', false],
+    'captureException, deduplicated' => [$repeated, 5, 'µs', false],
+    'request middleware, p50' => [$request['p50'], 20, 'µs', false],
+    'request middleware, p99' => [$request['p99'], 100, 'µs', false],
+    'request middleware, held while it runs' => [$request['bytes'], 8192, 'B', true],
+    'sending, per record' => [$sending, 5, 'µs', false],
+    'the queue at 1,000 records of 1 KiB' => [$queue, 2 * 1024 * 1024, 'B', true],
+    'requests per 1,000 events' => [$accept->requests, 10, '', true],
+];
+
+if (isset($flags['--json'])) {
+    echo json_encode(array_map(static fn (array $r): float|int => $r[0], $results), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), "\n";
+    exit(0);
+}
+$base = isset($flags['--against']) ? json_decode((string) file_get_contents($flags['--against']), true) : [];
+$failed = false;
+foreach ($results as $name => [$measured, $budget, $unit, $counter]) {
+    $was = is_array($base) && is_numeric($base[$name] ?? null) ? (float) $base[$name] : null;
+    $over = match (true) {
+        $counter && $was !== null && $measured > $was * 1.1 => 'over the base by more than 10%',
+        !$counter && $was !== null && $measured > $was * 2 => 'twice the base',
+        default => '',
+    };
+    $failed = $failed || $over !== '';
+    printf("%-42s %10s %-2s  budget %s%s%s%s\n", $name, number_format($measured, $measured < 100 ? 1 : 0), $unit, number_format($budget), $measured > $budget ? ' (over)' : '', $was === null ? '' : '  base '.number_format($was, $was < 100 ? 1 : 0), $over === '' ? '' : '  FAIL: '.$over);
+}
+exit($failed ? 1 : 0);

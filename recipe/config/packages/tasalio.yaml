@@ -2,4 +2,4 @@ tasalio:
     key: '%env(default::TASALIO_KEY)%'
     # trace_propagation_targets: ['api.example.com']
     # heartbeats:
-    #     App\Message\SendReports: '<monitor token>'
+    #     App\Message\SendReports: nightly-reports

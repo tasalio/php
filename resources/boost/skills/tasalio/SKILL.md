@@ -49,10 +49,10 @@ $total = Tasalio::startSpan('price cart', fn () => $pricing->total($cart));
 ## Heartbeats
 
 ```php
-Schedule::command('reports:send')->daily()->tasalioMonitor('<monitor token>');
+Schedule::command('reports:send')->daily()->tasalioMonitor();
 ```
 
-Elsewhere: `Tasalio::withHeartbeat('<token>', fn () => $this->sync());`.
+The heartbeat is named after the task (`reports-send`) and created from its schedule; pass a handle to name it yourself. Elsewhere: `Tasalio::withHeartbeat('nightly-sync', fn () => $this->sync());`.
 
 ## Check
 

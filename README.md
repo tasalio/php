@@ -64,7 +64,8 @@ php artisan tasalio:test
 - Every request, queued job, command and scheduled task is a span; queries and `Http::` calls are spans inside it. A job continues the trace and identity of the request that queued it, through Laravel's Context.
 - `Log::…` lines go out with the user and the trace when `tasalio` is in the log stack. `Log::error('…', ['exception' => $e])` is also reported as an error, once.
 - Livewire updates are named after their component and method.
-- `->tasalioMonitor('<token>')` on a scheduled task reports each run to a heartbeat monitor.
+- `->tasalioMonitor()` on a scheduled task checks each run in to a heartbeat named after the task (or `->tasalioMonitor('nightly-reports')`), created from the task's own schedule and time zone. A failed run sends its exit code and the end of its output.
+- `$dontFlash` names on the exception handler are redacted keys.
 - Laravel Boost picks up the guideline and skill in `resources/boost`.
 
 ```php
@@ -95,7 +96,8 @@ tasalio:
 - Kernel and console exceptions are reported (4xx HTTP exceptions are not), with the user from the security token, read when the error happens.
 - Every request, command and Messenger message is a span; `HttpClient` calls and DBAL 4 queries are spans inside it. A message carries the trace and identity of whoever dispatched it on a `TasalioStamp`.
 - Monolog sends to Tasalio through the `tasalio.monolog_handler` service, added to Monolog's handlers on its own (`log_level: false` turns that off).
-- `heartbeats: { App\Message\SendReports: '<token>' }` reports each Scheduler run of that message to a heartbeat monitor.
+- `heartbeats: { App\Message\SendReports: nightly-reports }` checks each Scheduler run of that message in to that heartbeat, created from the trigger's schedule. `~` names it after the class.
+- The form login's `password_parameter` is a redacted key.
 
 ```php
 public function __construct(private Tasalio\Client $tasalio) {}
@@ -113,12 +115,16 @@ $tasalio->scopeFromRequest($_SERVER);         // continue the browser's device, 
 $tasalio->identify($user->id, ['plan' => 'pro']);
 $tasalio->track('order_created', ['total' => 42]);
 $tasalio->logger()->info('cart loaded', ['items' => 3]);
-$tasalio->withHeartbeat('<token>', fn () => sync());
+$tasalio->withHeartbeat('nightly-sync', fn () => sync(), ['monitor' => ['schedule' => '0 3 * * *']]);
 ```
 
 Nothing is sent while a web request runs: what was captured goes out after the response, from the framework's terminate step or at shutdown after `fastcgi_finish_request()`. CLI scripts and workers send once `flushAt` records or `flushIntervalMs` have built up. `flush()` sends now; `close()` sends and stops. Both are bounded by `shutdownTimeoutMs`.
 
 Sign-out: call `$tasalio->reset()` so the next events are not the previous user's. Each request and job already starts with a fresh scope.
+
+### Heartbeats
+
+`checkIn('nightly-sync', 'start' | 'ok' | 'fail' | $exitCode, ['runId' => …, 'output' => …, 'monitor' => […]])` checks a job in by its heartbeat's handle; `monitor` (`schedule` or `interval_seconds`, `timezone`, `grace`, `name`) creates or updates the heartbeat. `withHeartbeat()` sends the start, runs the job and sends how it ended. `startHeartbeat('worker')` is for a process that runs for good: it checks in now and every minute while the client is used, and `tick()` ties that to your loop. Check-ins need the secret key, are queued and sent with the next flush in the order they were made, and never make the job wait or throw into it. Nothing is checked in from `development`, `dev`, `local`, `test` or `testing` unless `heartbeats` is `true`. A 32-character token from before handles still works.
 
 Consent belongs to the browser SDK, which never sets its cookies without it. On the server, `enabled: false` or `events: false` turns sending off.
 
@@ -131,19 +137,29 @@ Consent belongs to the browser SDK, which never sets its cookies without it. On 
 - **Lambda, Bref, Vapor**: Laravel and Symfony send at the end of each invocation. A plain handler calls `$tasalio->flush()` before it returns; it is bounded by `shutdownTimeoutMs`.
 - **Behind a proxy or a corporate CA**: `TASALIO_PROXY` (Laravel also reads `HTTPS_PROXY` from `.env`) and `caBundle`. PHP on Windows has no CA bundle of its own; the SDK uses the Windows certificate store.
 
-If ingest is down, slow, failing or answering garbage, your app's responses are unchanged: captures never wait on the network, sending happens after the response and is bounded, a host that did not answer is not asked again for a while, and heartbeat pings stop waiting on it for a minute.
+- **Stopping**: a CLI process flushes on `SIGTERM` and `SIGINT`, then lets the signal end it as it would have. An app with its own handler keeps it; `handleSignals: false` turns this off.
+
+If ingest is down, slow, failing or answering garbage, your app's responses are unchanged: captures and check-ins never wait on the network, sending happens after the response and is bounded, and a host that did not answer or said to wait is not asked again for a while. Web requests share that wait, through APCu when it is on and otherwise a small file in the temp directory holding only times, so a rate limit one request was given holds the next ones too.
 
 ## Overhead
 
-Measured with `php tests/Benchmark/bench.php` (PHP 8.5, sending to a stub that answers at once):
+Measured with `php tests/Benchmark/bench.php` (PHP 8.5, sending to a stub that answers at once), against the budgets every Tasalio SDK has. CI runs it on every pull request and fails when a counter grows by 10% or a timing doubles.
 
-| | |
-| --- | --- |
-| Per request: an event, a log line and six spans, sent after the response | 141 µs |
-| Memory held with 1,000 events, 1,000 log lines and 1,000 spans queued (the cap) | 1.9 MB |
-| CPU to encode, gzip and hand over those 3,000 records | 8 ms |
+| | Measured | Budget |
+| --- | --- | --- |
+| `track()` | 6 µs | 10 µs |
+| `captureException()`, the first of its kind | 23 µs | 100 µs |
+| `captureException()`, a repeat | 3 µs | 5 µs |
+| A request's middleware: start, route, end | 13 µs p50, 30 µs p99 | 20 µs, 100 µs |
+| Sending, per record | 3 µs | 5 µs |
+| 1,000 queued records of 1 KiB | 1.1 MiB | 2 MiB |
+| Requests per 1,000 events in a worker | 10 | |
+| Memory held while `track()` runs | 7.6 KiB | 4 KiB |
+| Memory held while a request's middleware runs | 14 KiB | 8 KiB |
 
-Queries and HTTP calls are not turned into spans when the request is not sampled.
+The last two are over: a record is encoded when it is queued, and PHP's JSON encoder starts with a 4 KiB buffer. A queued event keeps 0.5 KiB.
+
+Queries and HTTP calls are not turned into spans when the request is not sampled, and a crawler's or an uptime check's request is not traced at all.
 
 ## Options
 
@@ -159,12 +175,19 @@ Queries and HTTP calls are not turned into spans when the request is not sampled
 | `errorSampleRate`, `eventSampleRate` | | `1.0` |
 | `tracesSampleRate` | `TASALIO_TRACES_SAMPLE_RATE` | `1.0` |
 | `tracePropagationTargets` | | none: outgoing requests carry no headers |
-| `flushAt`, `flushIntervalMs`, `maxQueueSize` | | `100`, `5000`, `1000` |
-| `requestTimeoutMs`, `shutdownTimeoutMs` | | `10000`, `2000`; connecting gets 2 s at most, a heartbeat ping 5 s |
+| `flushAt`, `flushIntervalMs`, `maxBatchSize` | | `100`, `5000`, `1000` records a request; halved after a timeout |
+| `maxQueueSize`, `maxQueueBytes` | | `10000` records a queue (errors `200`), `16777216` bytes over all; the oldest spans go first, then logs, events, errors |
+| `requestTimeoutMs`, `shutdownTimeoutMs` | | `10000` for one request, all of it; `2000` for a whole flush. Connecting gets 2 s at most |
+| `handleSignals` | `TASALIO_HANDLE_SIGNALS` | `true`: flush on `SIGTERM` and `SIGINT` in CLI processes |
 | `proxy` | `TASALIO_PROXY` | none: cURL reads `https_proxy` from the process |
 | `caBundle` | | none: the system's CAs (on Windows, its certificate store) |
 | `sendDefaultPii` | | `false` |
-| `redactedKeys`, `ignoreErrors` | | none |
+| `redactedKeys` | | none: words (`card pin`) or `/patterns/`, added to the built-in list |
+| `redactValues`, `redactEnvValues` | | none, `true`: strings to filter wherever they appear, and the values of environment variables named like secrets |
+| `requestHeaders` | | none: header names to send besides the safe ones |
+| `ignoreErrors` | | none |
+| `logLevel`, `maxLogsPerSecond` | `TASALIO_LOG_LEVEL`, `TASALIO_MAX_LOGS_PER_SECOND` | `info` (`off` sends none), `1000` |
+| `heartbeats` | `TASALIO_HEARTBEATS` | `true`; `false` in `development`, `dev`, `local`, `test` and `testing` |
 | `beforeSend`, `beforeTrack`, `beforeBreadcrumb`, `beforeSendLog`, `beforeSendSpan` | | none |
 | `userResolver` | | set by the Laravel and Symfony integrations |
 | `debug`, `logger` | `TASALIO_DEBUG` | off; a PSR-3 logger or a callable |
@@ -172,7 +195,7 @@ Queries and HTTP calls are not turned into spans when the request is not sampled
 | `captureErrors`, `previousHandlerLevels` | | `false`; `registerHandlers()` on construction |
 | `shouldCapture`, `onError` | | none: a filter on throwables, and a callback for the SDK's own failures |
 | `maxBreadcrumbs`, `maxErrorsPerMinute`, `maxEventsPerMinute` | | `100`, `100`, `6000` |
-| `dedupe`, `attachStacktrace`, `contextLines` | | `true`, `false`, `5` |
+| `dedupe`, `attachStacktrace`, `sourceContextLines` | | `true`, `false`, `5` |
 | `gzip`, `autoFlush`, `transport` | | `true`, `true`, cURL |
 | `serverName`, `projectRoot` | | none, so no host name is sent; the Composer project |
 

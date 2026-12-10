@@ -201,9 +201,9 @@ final class Client
 
             $scope = $this->scopes->current();
             $overrides = [
-                'userId' => self::override($options, 'userId', Ids::validUserId(...)),
-                'deviceId' => self::override($options, 'deviceId', Ids::pickId(...)),
-                'sessionId' => self::override($options, 'sessionId', Ids::pickId(...)),
+                'userId' => self::override($options, 'userId'),
+                'deviceId' => self::override($options, 'deviceId'),
+                'sessionId' => self::override($options, 'sessionId'),
             ];
             $invalid = array_keys(array_filter($overrides, static fn (string|false|null $v): bool => $v === false));
             if ($invalid !== []) {
@@ -290,7 +290,7 @@ final class Client
             $set = $this->arrayArgument('identify', 'set', $set);
             $setOnce = $this->arrayArgument('identify', 'setOnce', $setOnce);
             $options = $this->arrayArgument('identify', 'options', $options);
-            $device = self::override($options, 'deviceId', Ids::pickId(...));
+            $device = self::override($options, 'deviceId');
             if ($device === false) {
                 $this->drop('invalid', 'identify');
                 $this->logger->warn("identify(\"{$id}\") was ignored: its deviceId is not a usable id");
@@ -1446,7 +1446,7 @@ final class Client
         }
 
         $scope = $this->scopes->current();
-        $explicit = self::override($hint, 'userId', Ids::validUserId(...));
+        $explicit = self::override($hint, 'userId');
         // An unusable explicit user is not replaced by the scope's: the error still goes, with no identity.
         $anonymous = $explicit === false;
         if ($anonymous) {
@@ -1919,16 +1919,16 @@ final class Client
     /**
      * Not given (null), given and usable (the id), or given and unusable (false): three different things.
      *
-     * @param array<array-key, mixed>        $options
-     * @param callable(mixed): (string|null) $validate
+     * @param array<array-key, mixed>         $options
+     * @param 'userId'|'deviceId'|'sessionId' $key
      */
-    private static function override(array $options, string $key, callable $validate): string|false|null
+    private static function override(array $options, string $key): string|false|null
     {
         if (!isset($options[$key])) {
             return null;
         }
 
-        return $validate($options[$key]) ?? false;
+        return ($key === 'userId' ? Ids::validUserId($options[$key]) : Ids::pickId($options[$key])) ?? false;
     }
 
     /**
