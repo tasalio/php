@@ -374,18 +374,27 @@ final class TasalioServiceProvider extends ServiceProvider
         $client = $this->client;
         ScheduledEvent::macro('tasalioMonitor', function (string $token) use ($client): ScheduledEvent {
             /** @var ScheduledEvent $this */
+            $event = $this;
+            /** @var string $run */
             $run = '';
+            $finished = static function () use (&$run): string {
+                return $run !== '' ? $run : (string) getenv('TASALIO_SCHEDULE_RUN_ID');
+            };
 
             return $this
-                ->before(static function () use ($client, $token, &$run): void {
+                ->before(static function () use ($client, $token, $event, &$run): void {
                     $run = bin2hex(random_bytes(16));
+                    if ($event->runInBackground) {
+                        // A background task finishes in `schedule:finish`, a child process that inherits $_ENV.
+                        $_ENV['TASALIO_SCHEDULE_RUN_ID'] = $run;
+                    }
                     $client->checkIn($token, 'start', ['runId' => $run]);
                 })
-                ->onSuccess(static function () use ($client, $token, &$run): void {
-                    $client->checkIn($token, 'ok', ['runId' => $run]);
+                ->onSuccess(static function () use ($client, $token, $finished): void {
+                    $client->checkIn($token, 'ok', ['runId' => $finished()]);
                 })
-                ->onFailure(static function () use ($client, $token, &$run): void {
-                    $client->checkIn($token, 'fail', ['runId' => $run]);
+                ->onFailure(static function () use ($client, $token, $finished): void {
+                    $client->checkIn($token, 'fail', ['runId' => $finished()]);
                 });
         });
         $listen(ScheduledTaskStarting::class, function (ScheduledTaskStarting $event): void {

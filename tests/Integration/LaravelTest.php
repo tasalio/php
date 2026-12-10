@@ -33,6 +33,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Output\BufferedOutput;
+use Symfony\Component\Process\Process;
 use Tasalio\Client;
 use Tasalio\Laravel\TasalioServiceProvider;
 use Tasalio\Span;
@@ -218,6 +219,40 @@ final class LaravelTest extends TestCase
         self::assertSame(['job failed', 'task failed'], array_map(static fn (array $e): mixed => Wire::get($e, 'exceptions', 0, 'value'), $errors));
         self::assertSame(['job', 'job'], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'type'), $errors));
         self::assertSame([false, false], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'handled'), $errors));
+    }
+
+    public function testABackgroundTaskFinishesTheRunItStartedFromTheScheduleFinishProcess(): void
+    {
+        $mutex = $this->app->make(CacheEventMutex::class);
+        $define = static function () use ($mutex): ScheduledEvent {
+            $task = (new ScheduledEvent($mutex, 'reports:send'))->runInBackground();
+            $task->tasalioMonitor('nightly'); // @phpstan-ignore method.notFound (a macro)
+
+            return $task;
+        };
+
+        $define()->callBeforeCallbacks($this->app);
+        // schedule:finish is a child of the process Laravel starts, and gets only its environment.
+        $child = new Process([\PHP_BINARY, '-r', "echo getenv('TASALIO_SCHEDULE_RUN_ID');"]);
+        $child->run();
+        unset($_ENV['TASALIO_SCHEDULE_RUN_ID']);
+        putenv('TASALIO_SCHEDULE_RUN_ID='.$child->getOutput());
+        try {
+            $define()->finish($this->app, 0);
+        } finally {
+            putenv('TASALIO_SCHEDULE_RUN_ID');
+        }
+        $this->app->make(Client::class)->flush();
+
+        $pings = array_values(array_filter($this->transport->requests, static fn (array $r): bool => str_starts_with($r['path'], '/v1/check-ins/nightly')));
+        self::assertSame(['/v1/check-ins/nightly/start', '/v1/check-ins/nightly'], array_column($pings, 'path'));
+        $runs = array_map(static function (array $ping): string {
+            parse_str((string) parse_url($ping['url'], \PHP_URL_QUERY), $query);
+
+            return \is_string($query['rid'] ?? null) ? $query['rid'] : '';
+        }, $pings);
+        self::assertMatchesRegularExpression('/^[0-9a-f]{32}$/', $runs[0]);
+        self::assertSame($runs[0], $runs[1]);
     }
 
     public function testTheTestCommandSaysWhatArrivedAndFailsWhenTheClientIsOff(): void
