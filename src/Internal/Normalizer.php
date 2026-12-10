@@ -38,6 +38,7 @@ final class Normalizer
      * @param list<string> $redactedKeys     extra key fragments to redact, on top of the built-in set
      * @param list<string> $propertyDenylist top-level keys dropped outright, by exact name
      * @param int          $maxNodes         nested values visited in one normalize() call
+     * @param list<string> $unredacted       top-level keys never redacted
      */
     public function __construct(
         private readonly int $maxStringBytes = Limits::MAX_STRING_BYTES,
@@ -46,6 +47,7 @@ final class Normalizer
         private readonly array $redactedKeys = [],
         private readonly array $propertyDenylist = [],
         private readonly int $maxNodes = self::MAX_NODES,
+        private readonly array $unredacted = [],
     ) {
     }
 
@@ -85,7 +87,7 @@ final class Normalizer
      */
     private function visit(string $key, mixed $value, int $depth, \SplObjectStorage $path, ?callable $onDrop, int &$budget): mixed
     {
-        if (self::isSensitiveKey($key, $this->redactedKeys)) {
+        if (($depth > 1 || !\in_array($key, $this->unredacted, true)) && self::isSensitiveKey($key, $this->redactedKeys)) {
             return self::REDACTED;
         }
         if (\is_string($value)) {
@@ -206,7 +208,7 @@ final class Normalizer
     public function redact(array $values): array
     {
         foreach ($values as $key => $value) {
-            if (self::isSensitiveKey($key, $this->redactedKeys)) {
+            if (!\in_array($key, $this->unredacted, true) && self::isSensitiveKey($key, $this->redactedKeys)) {
                 $values[$key] = self::REDACTED;
             }
         }

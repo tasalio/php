@@ -317,4 +317,22 @@ final class ClientTest extends TestCase
         self::assertSame('pro', Wire::attribute($span, 'plan'));
         self::assertSame('[Filtered]', Wire::attribute(Wire::get($transport->records('/v1/logs', 'resourceLogs'), 0, 'scopeLogs', 0, 'logRecords', 0), 'account_number'));
     }
+
+    public function testSpansAndLogsKeepTheirOwnIdentityAttributes(): void
+    {
+        $transport = new RecordingTransport();
+        $client = $this->client($transport, ['tracesSampleRate' => 1.0]);
+        $own = ['user.id' => 'u-1', 'device.id' => 'd-1', 'session.id' => 's-1', 'session_token' => 'secret'];
+        $client->openSpan('charge', ['attributes' => $own])->end();
+        $client->log('info', 'charged', $own);
+        $client->flush();
+
+        $records = [$transport->spans()[0] ?? null, Wire::get($transport->records('/v1/logs', 'resourceLogs'), 0, 'scopeLogs', 0, 'logRecords', 0)];
+        foreach ($records as $record) {
+            self::assertSame('u-1', Wire::attribute($record, 'user.id'));
+            self::assertSame('d-1', Wire::attribute($record, 'device.id'));
+            self::assertSame('s-1', Wire::attribute($record, 'session.id'));
+            self::assertSame('[Filtered]', Wire::attribute($record, 'session_token'));
+        }
+    }
 }

@@ -40,7 +40,22 @@ final class LogRecord
      */
     public function __construct(int $maxDepth, array $redactedKeys = [], array $propertyDenylist = [])
     {
-        $this->normalizer = new Normalizer(self::MAX_VALUE_BYTES, $maxDepth, self::MAX_ATTRIBUTES, $redactedKeys, $propertyDenylist, self::MAX_NODES);
+        // A record's own user.id, device.id and session.id are ids, though "session" is a sensitive word.
+        $this->normalizer = new Normalizer(self::MAX_VALUE_BYTES, $maxDepth, self::MAX_ATTRIBUTES, $redactedKeys, $propertyDenylist, self::MAX_NODES, ['user.id', 'device.id', 'session.id']);
+    }
+
+    /**
+     * Span attributes, redacted as log attributes are.
+     *
+     * @template T
+     *
+     * @param array<string, T> $attributes
+     *
+     * @return array<string, T|string>
+     */
+    public function redact(array $attributes): array
+    {
+        return $this->normalizer->redact($attributes);
     }
 
     /**

@@ -1204,7 +1204,7 @@ final class Client
                 return;
             }
             $attributes = [];
-            foreach ($this->normalizer->redact($span->attributes()) + $this->identity() as $key => $value) {
+            foreach ($this->logRecords->redact($span->attributes()) + $this->identity() as $key => $value) {
                 $attributes[] = ['key' => $key, 'value' => LogRecord::attribute($key, $value)];
             }
             $status = $span->isError() ? ['code' => 2, 'message' => Bytes::truncate(Scrub::capped($span->errorMessage(), 1024), 1024)] : ['code' => 0];

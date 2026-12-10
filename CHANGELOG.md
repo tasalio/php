@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `redactedKeys` and the built-in key list now filter traits and span attributes, and `redactedKeys` filters tags. Properties, context, breadcrumb data and log attributes already were.
+- `redactedKeys` and the built-in key list now filter traits and span attributes, and `redactedKeys` filters tags. Properties, context, breadcrumb data and log attributes already were. A span's or log line's own `user.id`, `device.id` and `session.id` are kept, not `[Filtered]`.
 - The host name (`host.name`, `$server_name`) is sent only when the app sets `serverName`; it no longer defaults to `gethostname()`.
 - Normalising properties, context, breadcrumb data and log attributes never runs the app's code: an object other than a `stdClass`, a date, an enum or a throwable is sent as its class name, without calling `jsonSerialize()`, `__toString()` or property hooks. An Eloquent model's `$appends` no longer run queries when it is passed as a value.
 - Laravel: a `->tasalioMonitor()` task with `->runInBackground()` closes the run it started. The run id reaches `schedule:finish` through the environment it inherits, so its `ok` or `fail` carries the same `?rid=` as the `start`.
