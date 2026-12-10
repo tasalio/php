@@ -34,6 +34,21 @@ final class TracingTest extends TestCase
         return new Client(['key' => 'tsl_sk_test', 'transport' => $this->transport, 'autoFlush' => false, 'logger' => static function (): void {}]);
     }
 
+    public function testABotsRequestIsNotTracedAndItsErrorsStillAre(): void
+    {
+        $client = $this->client();
+        foreach (['Mozilla/5.0 (compatible; tasalio-uptime/1.0)', 'Mozilla/5.0 (Macintosh) Safari/605'] as $agent) {
+            $client->startRequest(['method' => 'GET', 'path' => '/health', 'headers' => ['User-Agent' => $agent, 'traceparent' => '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01']]);
+            $client->openSpan('SELECT')->end();
+            $client->captureException(new \RuntimeException('down for '.$agent));
+            $client->endRequest(500);
+        }
+        $client->flush();
+
+        self::assertSame(['SELECT', 'GET'], array_column($this->transport->spans(), 'name'));
+        self::assertCount(2, $this->transport->records('/v1/errors', 'errors'));
+    }
+
     public function testLogsAndErrorsCarryTheActiveSpan(): void
     {
         $client = $this->client();

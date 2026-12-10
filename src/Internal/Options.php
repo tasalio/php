@@ -17,27 +17,38 @@ final class Options
 {
     public const DEFAULT_HOST = 'https://in.tasalio.com';
 
-    /** Where the release is found when none is given, in order (spec section 23). */
+    /** Where the release is found when none is given, in order (spec section 23): the host, then CI, then the generic names. */
     private const RELEASE_ENV = [
-        'TASALIO_RELEASE', 'VERCEL_GIT_COMMIT_SHA', 'CF_PAGES_COMMIT_SHA', 'RENDER_GIT_COMMIT', 'RAILWAY_GIT_COMMIT_SHA',
-        'HEROKU_SLUG_COMMIT', 'GITHUB_PR_HEAD_SHA', 'GITHUB_SHA', 'CI_COMMIT_SHA', 'FORGE_DEPLOY_COMMIT', 'VAPOR_COMMIT_HASH',
-        'LARAVEL_CLOUD_DEPLOY_UUID', 'SOURCE_VERSION', 'GIT_COMMIT', 'AWS_LAMBDA_FUNCTION_VERSION',
+        'TASALIO_RELEASE',
+        'VERCEL_GIT_COMMIT_SHA', 'CF_PAGES_COMMIT_SHA', 'RENDER_GIT_COMMIT', 'RAILWAY_GIT_COMMIT_SHA', 'HEROKU_SLUG_COMMIT', 'HEROKU_BUILD_COMMIT',
+        'SOURCE_VERSION', 'FORGE_DEPLOY_COMMIT', 'LARAVEL_CLOUD_DEPLOY_UUID', 'VAPOR_COMMIT_HASH',
+        'GITHUB_PR_HEAD_SHA', 'GITHUB_SHA', 'CI_MERGE_REQUEST_SOURCE_BRANCH_SHA', 'CI_COMMIT_SHA', 'BITBUCKET_COMMIT', 'CIRCLE_SHA1',
+        'BUILD_SOURCEVERSION', 'CODEBUILD_RESOLVED_SOURCE_VERSION', 'AWS_COMMIT_ID', 'BUILDKITE_COMMIT', 'DRONE_COMMIT_SHA', 'SEMAPHORE_GIT_SHA',
+        'CIRRUS_CHANGE_IN_REPO', 'CM_COMMIT', 'GIT_CLONE_COMMIT_HASH', 'TRAVIS_PULL_REQUEST_SHA', 'COMMIT_REF',
+        'GIT_COMMIT', 'BUILD_VCS_NUMBER',
     ];
+
+    /** Environments a heartbeat does not check in from unless `heartbeats` says so. */
+    private const LOCAL_ENVIRONMENTS = ['development', 'dev', 'local', 'test', 'testing'];
 
     private const KNOWN = [
         'key', 'host', 'enabled', 'debug', 'release', 'environment', 'service', 'errors', 'events', 'logs', 'traces',
-        'errorSampleRate', 'eventSampleRate', 'tracesSampleRate', 'flushAt', 'flushIntervalMs', 'maxQueueSize', 'requestTimeoutMs',
-        'shutdownTimeoutMs', 'sendDefaultPii', 'redactedKeys', 'ignoreErrors', 'beforeSend', 'beforeTrack', 'beforeBreadcrumb',
-        'beforeSendLog', 'beforeSendSpan', 'tracePropagationTargets', 'logger',
+        'errorSampleRate', 'eventSampleRate', 'tracesSampleRate', 'flushAt', 'flushIntervalMs', 'maxQueueSize', 'maxQueueBytes', 'maxBatchSize',
+        'requestTimeoutMs', 'shutdownTimeoutMs', 'handleSignals', 'sendDefaultPii', 'redactedKeys', 'redactValues', 'redactEnvValues',
+        'requestHeaders', 'sourceContextLines', 'logLevel', 'maxLogsPerSecond', 'heartbeats', 'ignoreErrors', 'beforeSend', 'beforeTrack',
+        'beforeBreadcrumb', 'beforeSendLog', 'beforeSendSpan', 'tracePropagationTargets', 'logger',
         'serverName', 'initialScope', 'gzip', 'autoFlush', 'maxBreadcrumbs', 'maxErrorsPerMinute', 'maxEventsPerMinute', 'dedupe',
         'attachStacktrace', 'projectRoot', 'contextLines', 'onError', 'transport', 'captureErrors', 'previousHandlerLevels',
-        'userResolver', 'shouldCapture', 'proxy', 'caBundle',
+        'userResolver', 'shouldCapture', 'proxy', 'caBundle', 'clock',
     ];
 
     /**
      * @param array{userId: string|null, deviceId: string|null, sessionId: string|null, tags: array<string, string>, context: array<string, mixed>} $initialScope
      * @param list<string>                                                                                                                          $ignoreErrors
      * @param list<string>                                                                                                                          $redactedKeys
+     * @param list<string>                                                                                                                          $redactValues            the app's literals, its secret environment values and the key itself
+     * @param list<string>                                                                                                                          $requestHeaders          lowercased
+     * @param int|null                                                                                                                              $logLevel                the lowest severity number sent, or null for none
      * @param list<string>                                                                                                                          $tracePropagationTargets
      * @param list<callable>                                                                                                                        $beforeSend
      * @param list<callable>                                                                                                                        $beforeTrack
@@ -62,8 +73,11 @@ final class Options
         public readonly int $flushAt,
         public readonly int $flushIntervalMs,
         public readonly int $maxQueueSize,
+        public readonly int $maxQueueBytes,
+        public readonly int $maxBatchSize,
         public readonly int $requestTimeoutMs,
         public readonly int $shutdownTimeoutMs,
+        public readonly bool $handleSignals,
         public readonly bool $gzip,
         public readonly bool $autoFlush,
         public readonly bool $captureErrors,
@@ -78,6 +92,11 @@ final class Options
         public readonly array $ignoreErrors,
         public readonly bool $sendDefaultPii,
         public readonly array $redactedKeys,
+        public readonly array $redactValues,
+        public readonly array $requestHeaders,
+        public readonly ?int $logLevel,
+        public readonly int $maxLogsPerSecond,
+        public readonly bool $heartbeats,
         public readonly array $tracePropagationTargets,
         public readonly bool $attachStacktrace,
         public readonly string $projectRoot,
@@ -91,15 +110,17 @@ final class Options
         public readonly ?\Closure $userResolver,
         public readonly ?\Closure $shouldCapture,
         public readonly Transport $transport,
+        public readonly Clock $clock,
         public readonly ?string $inert,
     ) {
     }
 
     /**
      * @param array<string, mixed>                    $options
-     * @param (callable(string): (string|false))|null $env     reads an environment variable
+     * @param (callable(string): (string|false))|null $env         reads an environment variable
+     * @param array<array-key, mixed>|null            $environment every environment variable, for `redactEnvValues`
      */
-    public static function resolve(array $options, Logger $logger, ?callable $env = null): self
+    public static function resolve(array $options, Logger $logger, ?callable $env = null, ?array $environment = null): self
     {
         $env ??= static fn (string $name): string|false => self::string(self::call('getenv', $name)) ?? false;
         $read = static function (string $name) use ($env): string {
@@ -114,8 +135,11 @@ final class Options
             }
         }
 
-        $clampInt = static function (string $name, int $min, int $max, int $fallback) use ($options, $logger): int {
+        $clampInt = static function (string $name, int $min, int $max, int $fallback, string $envName = '') use ($options, $logger, $read): int {
             $value = $options[$name] ?? null;
+            if ($value === null && $envName !== '' && is_numeric($read($envName))) {
+                $value = (float) $read($envName);
+            }
             if ($value === null) {
                 return $fallback;
             }
@@ -212,7 +236,7 @@ final class Options
         }
 
         $flushAt = $clampInt('flushAt', 1, 1000, 100);
-        $maxQueueSize = $clampInt('maxQueueSize', 1, 100_000, 1000);
+        $maxQueueSize = $clampInt('maxQueueSize', 1, 100_000, 10_000);
         if ($maxQueueSize < $flushAt) {
             $logger->warn("maxQueueSize {$maxQueueSize} is below flushAt {$flushAt}; raised to match");
             $maxQueueSize = $flushAt;
@@ -228,8 +252,34 @@ final class Options
 
         $release = $text('release');
         foreach (self::RELEASE_ENV as $name) {
-            $release = $release !== '' ? $release : ($name === 'GITHUB_PR_HEAD_SHA' ? self::pullRequestHead($read) : $read($name));
+            if ($release !== '') {
+                break;
+            }
+            $found = $name === 'GITHUB_PR_HEAD_SHA' ? self::pullRequestHead($read) : $read($name);
+            // A template nothing expanded, `$NAME` or `${NAME}`, or the variable's own name, is not a release.
+            $release = preg_match('/^\$\{?\w+\}?$/', $found) === 1 || $found === $name ? '' : $found;
         }
+
+        $environmentName = $text('environment', 'TASALIO_ENVIRONMENT') ?: 'production';
+        $redactedKeys = [];
+        foreach ($strings('redactedKeys') as $entry) {
+            if (preg_match('/^\/.*\/[a-zA-Z]*$/s', $entry) === 1 && !Redactor::isPattern($entry)) {
+                $logger->warn('a redactedKeys pattern does not compile and was ignored');
+                continue;
+            }
+            $redactedKeys[] = $entry;
+        }
+        $redactValues = [...$strings('redactValues'), $key];
+        if ($bool('redactEnvValues', true)) {
+            $environment ??= (\is_array($all = self::call('getenv')) ? $all : []) + $_ENV;
+            array_push($redactValues, ...(new Redactor($redactedKeys))->secretsOf($environment));
+        }
+        $logLevel = strtolower($text('logLevel', 'TASALIO_LOG_LEVEL')) ?: 'info';
+        if ($logLevel !== 'off' && !isset(LogRecord::SEVERITY[$logLevel])) {
+            $logger->warn('logLevel must be a log level or "off"; using info');
+            $logLevel = 'info';
+        }
+        $clock = $options['clock'] ?? null;
 
         $transport = $options['transport'] ?? null;
         if ($transport !== null && !$transport instanceof Transport) {
@@ -256,15 +306,18 @@ final class Options
             logs: $logs,
             traces: $traces,
             release: $release,
-            environment: $text('environment', 'TASALIO_ENVIRONMENT') ?: 'production',
+            environment: $environmentName,
             service: self::service($text('service', 'TASALIO_SERVICE'), $read('OTEL_SERVICE_NAME')),
             serverName: $text('serverName'),
             initialScope: self::initialScope($options['initialScope'] ?? null, $logger),
             flushAt: $flushAt,
             flushIntervalMs: $clampInt('flushIntervalMs', 100, 3_600_000, 5_000),
             maxQueueSize: $maxQueueSize,
+            maxQueueBytes: $clampInt('maxQueueBytes', 1024, 1 << 30, 16 * 1024 * 1024),
+            maxBatchSize: $clampInt('maxBatchSize', 1, Limits::MAX_BATCH_ITEMS, Limits::MAX_BATCH_ITEMS),
             requestTimeoutMs: $clampInt('requestTimeoutMs', 100, 60_000, 10_000),
             shutdownTimeoutMs: $clampInt('shutdownTimeoutMs', 100, 60_000, 2_000),
+            handleSignals: $bool('handleSignals', true, 'TASALIO_HANDLE_SIGNALS'),
             gzip: $bool('gzip', true),
             autoFlush: $bool('autoFlush', true),
             captureErrors: $bool('captureErrors', false),
@@ -278,11 +331,16 @@ final class Options
             dedupe: $bool('dedupe', true),
             ignoreErrors: $strings('ignoreErrors'),
             sendDefaultPii: $bool('sendDefaultPii', false),
-            redactedKeys: $strings('redactedKeys'),
+            redactedKeys: $redactedKeys,
+            redactValues: array_values(array_unique($redactValues)),
+            requestHeaders: array_map(strtolower(...), $strings('requestHeaders')),
+            logLevel: $logLevel === 'off' ? null : LogRecord::SEVERITY[$logLevel],
+            maxLogsPerSecond: $clampInt('maxLogsPerSecond', 0, 1_000_000, 1000, 'TASALIO_MAX_LOGS_PER_SECOND'),
+            heartbeats: $bool('heartbeats', !\in_array(strtolower($environmentName), self::LOCAL_ENVIRONMENTS, true), 'TASALIO_HEARTBEATS'),
             tracePropagationTargets: $strings('tracePropagationTargets'),
             attachStacktrace: $bool('attachStacktrace', false),
             projectRoot: $text('projectRoot') !== '' ? rtrim($text('projectRoot'), '/\\') : self::projectRoot(),
-            contextLines: $clampInt('contextLines', 0, 20, 5),
+            contextLines: $clampInt(isset($options['sourceContextLines']) ? 'sourceContextLines' : 'contextLines', 0, 20, 5),
             beforeSend: $hooks('beforeSend'),
             beforeTrack: $hooks('beforeTrack'),
             beforeBreadcrumb: $hooks('beforeBreadcrumb'),
@@ -292,6 +350,7 @@ final class Options
             userResolver: $closure('userResolver'),
             shouldCapture: $closure('shouldCapture'),
             transport: $transport ?? new CurlTransport($text('proxy', 'TASALIO_PROXY') ?: null, $text('caBundle') ?: null),
+            clock: $clock instanceof Clock ? $clock : new Clock(),
             inert: $inert,
         );
 
@@ -324,9 +383,12 @@ final class Options
             initialScope: ['userId' => null, 'deviceId' => null, 'sessionId' => null, 'tags' => [], 'context' => []],
             flushAt: 100,
             flushIntervalMs: 5_000,
-            maxQueueSize: 1000,
+            maxQueueSize: 10_000,
+            maxQueueBytes: 16 * 1024 * 1024,
+            maxBatchSize: Limits::MAX_BATCH_ITEMS,
             requestTimeoutMs: 10_000,
             shutdownTimeoutMs: 2_000,
+            handleSignals: false,
             gzip: false,
             autoFlush: false,
             captureErrors: false,
@@ -341,6 +403,11 @@ final class Options
             ignoreErrors: [],
             sendDefaultPii: false,
             redactedKeys: [],
+            redactValues: [],
+            requestHeaders: [],
+            logLevel: null,
+            maxLogsPerSecond: 0,
+            heartbeats: false,
             tracePropagationTargets: [],
             attachStacktrace: false,
             projectRoot: '',
@@ -354,6 +421,7 @@ final class Options
             userResolver: null,
             shouldCapture: null,
             transport: new CurlTransport(),
+            clock: new Clock(),
             inert: $reason,
         );
     }

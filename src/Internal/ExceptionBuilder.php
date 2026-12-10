@@ -16,8 +16,10 @@ namespace Tasalio\Internal;
  *
  * Context lines: a few lines of source around the in-app frames nearest the crash, so an occurrence
  * can be read without opening the repository at that commit. Bounded: at most five frames per
- * report, files over a megabyte or lines past 10 000 skipped, a small cache that remembers misses,
- * and every line scrubbed and capped.
+ * report, files over a megabyte or lines past 10 000 skipped, and a small cache that remembers misses.
+ *
+ * Messages and source lines leave here unredacted, cut with room to spare: the client redacts the
+ * whole error after `beforeSend` and cuts them to MAX_LINE_BYTES and the message limit then.
  *
  * @internal
  *
@@ -27,7 +29,7 @@ namespace Tasalio\Internal;
 final class ExceptionBuilder
 {
     private const MAX_FRAMES_WITH_SOURCE = 5;
-    private const MAX_LINE_BYTES = 256;
+    public const MAX_LINE_BYTES = 256;
     private const MAX_LINENO_FOR_SOURCE = 10_000;
     private const MAX_SOURCE_FILE_BYTES = 1024 * 1024;
     private const CACHE_SIZE = 32;
@@ -56,12 +58,11 @@ final class ExceptionBuilder
             $seen->offsetSet($current, null);
             $exception = [
                 'type' => Bytes::truncate($current::class, Limits::MAX_TYPE_BYTES),
-                // Scrubbed before truncating: a token cut in half is still most of a token.
-                'value' => Scrub::capped($current->getMessage(), Limits::MAX_MESSAGE_BYTES),
+                'value' => self::wide($current->getMessage(), Limits::MAX_MESSAGE_BYTES),
                 'stack' => $this->stack($current->getTrace(), $current->getFile(), $current->getLine()),
             ];
             if ($this->includeRawStack) {
-                $exception['stack_raw'] = Scrub::capped($current->getTraceAsString(), Limits::MAX_STACK_RAW_BYTES);
+                $exception['stack_raw'] = self::wide($current->getTraceAsString(), Limits::MAX_STACK_RAW_BYTES);
             }
             $chain[] = $exception;
             $current = $current->getPrevious();
@@ -79,7 +80,7 @@ final class ExceptionBuilder
      */
     public static function fromMessage(string $message, array $stack = [], string $type = 'Message'): array
     {
-        return [['type' => Bytes::truncate($type, Limits::MAX_TYPE_BYTES), 'value' => Scrub::capped($message, Limits::MAX_MESSAGE_BYTES), 'stack' => $stack]];
+        return [['type' => Bytes::truncate($type, Limits::MAX_TYPE_BYTES), 'value' => self::wide($message, Limits::MAX_MESSAGE_BYTES), 'stack' => $stack]];
     }
 
     /**
@@ -206,7 +207,7 @@ final class ExceptionBuilder
 
         if ($lines !== null) {
             $index = $line - 1;
-            $clean = static fn (string $text): string => Scrub::capped($text, self::MAX_LINE_BYTES);
+            $clean = static fn (string $text): string => self::wide($text, self::MAX_LINE_BYTES);
             $frame['pre_context'] = array_map($clean, \array_slice($lines, max(0, $index - $this->contextLines), min($index, $this->contextLines)));
             $frame['context_line'] = $clean($lines[$index]);
             $frame['post_context'] = array_map($clean, \array_slice($lines, $index + 1, $this->contextLines));
@@ -265,5 +266,10 @@ final class ExceptionBuilder
         }
 
         return $function;
+    }
+
+    private static function wide(string $text, int $maxBytes): string
+    {
+        return Bytes::truncate($text, $maxBytes + Redactor::SLACK_BYTES);
     }
 }

@@ -42,12 +42,12 @@ final class Backoff
     private $random;
 
     /**
-     * @param (callable(): float)|null $now    milliseconds
+     * @param (callable(): float)|null $now    monotonic milliseconds
      * @param (callable(): float)|null $random in [0, 1)
      */
     public function __construct(?callable $now = null, ?callable $random = null)
     {
-        $this->now = $now ?? static fn (): float => microtime(true) * 1000;
+        $this->now = $now ?? static fn (): float => hrtime(true) / 1e6;
         $this->random = $random ?? static fn (): float => random_int(0, (1 << 53) - 1) / (1 << 53);
     }
 
@@ -81,6 +81,33 @@ final class Backoff
             $wait = $floor ? max($server, $this->schedule($strikes)) : ($server > 0 ? $server : $this->schedule($strikes));
             $this->until[$category] = max($this->until[$category] ?? 0, $now + $wait);
         }
+    }
+
+    /**
+     * What is left of these categories' holds, to share with the requests that follow.
+     *
+     * @param list<string> $categories
+     *
+     * @return array<string, array{float, int}> category => [seconds left, strikes]
+     */
+    public function held(array $categories): array
+    {
+        $now = ($this->now)();
+        $out = [];
+        foreach ($categories as $category) {
+            if (($this->until[$category] ?? 0) > $now) {
+                $out[$category] = [($this->until[$category] - $now) / 1000, $this->strikes[$category] ?? 0];
+            }
+        }
+
+        return $out;
+    }
+
+    /** A hold another request saw: kept as it was left, never shortened. */
+    public function resume(string $category, float $seconds, int $strikes): void
+    {
+        $this->until[$category] = max($this->until[$category] ?? 0, ($this->now)() + $seconds * 1000);
+        $this->strikes[$category] = max($this->strikes[$category] ?? 0, $strikes);
     }
 
     /**

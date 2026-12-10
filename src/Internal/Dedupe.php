@@ -22,11 +22,11 @@ final class Dedupe
     private $now;
 
     /**
-     * @param (callable(): float)|null $now milliseconds
+     * @param (callable(): float)|null $now monotonic milliseconds
      */
     public function __construct(private readonly int $size = 20, private readonly int $windowMs = 5_000, ?callable $now = null)
     {
-        $this->now = $now ?? static fn (): float => microtime(true) * 1000;
+        $this->now = $now ?? static fn (): float => hrtime(true) / 1e6;
     }
 
     /**

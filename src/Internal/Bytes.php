@@ -26,10 +26,36 @@ final class Bytes
         $cut = $maxBytes;
         // The byte at $cut is the first one left out. While it continues a sequence, the character
         // it belongs to started earlier and would be split, so the cut moves back to its first byte.
-        while ($cut > 0 && (\ord($value[$cut]) & 0xC0) === 0x80) {
+        // A character has three continuation bytes at most; more than that is not UTF-8 to keep whole.
+        for ($back = 0; $back < 3 && $cut > 0 && (\ord($value[$cut]) & 0xC0) === 0x80; ++$back) {
             --$cut;
         }
 
         return substr($value, 0, $cut);
+    }
+
+    /** The last $maxBytes bytes at most, starting on a character. */
+    public static function tail(string $value, int $maxBytes): string
+    {
+        $from = \strlen($value) - $maxBytes;
+        if ($from <= 0) {
+            return $value;
+        }
+        for ($forward = 0; $forward < 3 && isset($value[$from]) && (\ord($value[$from]) & 0xC0) === 0x80; ++$forward) {
+            ++$from;
+        }
+
+        return substr($value, $from);
+    }
+
+    /** Valid UTF-8: a byte that is not becomes U+FFFD, as the JSON encoder would write it. */
+    public static function utf8(string $value): string
+    {
+        if (preg_match('//u', $value) === 1) {
+            return $value;
+        }
+        $clean = json_decode((string) json_encode($value, \JSON_INVALID_UTF8_SUBSTITUTE | \JSON_UNESCAPED_UNICODE), false, 2);
+
+        return \is_string($clean) ? $clean : '';
     }
 }

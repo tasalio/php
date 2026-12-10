@@ -11,6 +11,7 @@ use Tasalio\Internal\Dedupe;
 use Tasalio\Internal\Dispatcher;
 use Tasalio\Internal\ExceptionBuilder;
 use Tasalio\Internal\Handlers;
+use Tasalio\Internal\Heartbeats;
 use Tasalio\Internal\Hooks;
 use Tasalio\Internal\Ids;
 use Tasalio\Internal\InboundFilter;
@@ -23,9 +24,10 @@ use Tasalio\Internal\Normalizer;
 use Tasalio\Internal\Options;
 use Tasalio\Internal\Privacy;
 use Tasalio\Internal\Propagation;
+use Tasalio\Internal\Redactor;
 use Tasalio\Internal\Sampling;
 use Tasalio\Internal\ScopeStore;
-use Tasalio\Internal\Scrub;
+use Tasalio\Internal\SharedHold;
 use Tasalio\Internal\Shutdown;
 use Tasalio\Internal\Trace;
 use Tasalio\Internal\TraceContext;
@@ -60,11 +62,6 @@ use Tasalio\Transport\Response;
 final class Client
 {
     private const PENDING_ERRORS = 200;
-    private const QUEUE_BYTES = 32 * 1024 * 1024;
-    private const ERROR_QUEUE_BYTES = 8 * 1024 * 1024;
-    private const MAX_CHECK_IN_BODY_BYTES = 10_000;
-    /** A ping holds up the task it reports on, so it waits less than a batch does. */
-    private const CHECK_IN_TIMEOUT_MS = 5000;
 
     private readonly Options $o;
     private readonly Logger $logger;
@@ -74,7 +71,9 @@ final class Client
     private readonly Dedupe $dedupe;
     private readonly Valve $errorValve;
     private readonly Valve $eventValve;
+    private readonly ?Valve $logValve;
     private readonly KeyedValve $typeValve;
+    private readonly Redactor $redactor;
     private readonly Normalizer $normalizer;
     private readonly ExceptionBuilder $exceptions;
     private readonly LogRecord $logRecords;
@@ -88,9 +87,15 @@ final class Client
     private bool $handlersInstalled = false;
     private bool $shutdownFlushed = false;
     private bool $logging = false;
+    private bool $inHook = false;
+
+    /** @var array<string, true> scheduled tasks already said to run too often to check in */
+    private array $skipped = [];
     private float $lastFlush;
     private int $pid;
-    private float $pingsDownUntil = 0.0;
+    private Heartbeats $pings;
+    /** @var array<string, Heartbeat> */
+    private array $beats = [];
     /** The next scope entered belongs to a unit started inside a running one. */
     private bool $nesting = false;
     private bool $unsampled = false;
@@ -124,9 +129,10 @@ final class Client
         $this->o = $o;
         $this->reported = new \WeakMap();
 
-        $this->normalizer = new Normalizer(redactedKeys: $this->o->redactedKeys);
+        $this->redactor = $redactor = new Redactor($this->o->redactedKeys, $this->o->redactValues);
+        $this->normalizer = new Normalizer($redactor);
         $this->exceptions = new ExceptionBuilder($this->o->projectRoot, false, $this->o->contextLines);
-        $this->logRecords = new LogRecord(Limits::MAX_DEPTH, $this->o->redactedKeys);
+        $this->logRecords = new LogRecord($redactor, Limits::MAX_DEPTH);
         $this->context = $this->baseContext();
         $this->resource = LogRecord::resource($this->o);
 
@@ -141,8 +147,11 @@ final class Client
         $this->errorValve = new Valve($this->o->maxErrorsPerMinute);
         $this->eventValve = new Valve($this->o->maxEventsPerMinute);
         $this->typeValve = new KeyedValve(max(1, intdiv($this->o->maxErrorsPerMinute, 2)));
+        $rate = $this->o->maxLogsPerSecond;
+        $this->logValve = $rate > 0 ? new Valve($rate * 60, burst: $rate * 10) : null;
         $this->dispatcher = $this->newDispatcher();
-        $this->lastFlush = microtime(true);
+        $this->pings = new Heartbeats($this->o, $this->logger);
+        $this->lastFlush = $this->o->clock->now();
         $this->pid = (int) getmypid();
 
         if ($this->o->inert === null && $this->o->autoFlush) {
@@ -150,7 +159,7 @@ final class Client
                 if ($client instanceof self) {
                     $client->flushAtShutdown();
                 }
-            }));
+            }, $this->o->handleSignals));
         }
         if ($this->o->inert === null && $this->o->captureErrors) {
             $this->registerHandlers();
@@ -224,25 +233,20 @@ final class Client
                 return;
             }
 
-            $context = $this->normalizer->normalize($scope->route() === null ? $this->context : $this->context + ['$route' => $scope->route()]);
-            $payload = $this->normalizer->normalize(
-                array_replace($scope->properties(), $properties),
-                fn (string $key, string $reason) => $this->logger->warn("property \"{$key}\" on \"{$name}\" was ".match ($reason) {
-                    'truncated' => 'truncated',
-                    'depth' => 'flattened past depth '.Limits::MAX_DEPTH,
-                    default => 'dropped: too many properties',
-                }),
-            );
+            // A hook sees the record before it is redacted, and what it returns is redacted after it.
+            $raw = $this->o->beforeTrack !== [] && !$this->inHook;
+            $context = $this->normalizer->normalize($scope->route() === null ? $this->context : $this->context + ['$route' => $scope->route()], null, $raw);
+            $payload = $this->normalizer->normalize(array_replace($scope->properties(), $properties), $this->propertyWarning($name), $raw);
             $event = [
                 'name' => $name,
-                'event_id' => Ids::uuidv7(),
+                'event_id' => $this->eventId($options) ?? Ids::uuidv7(),
                 'timestamp' => $timestamp,
                 'payload' => $this->capProperties($name, $payload, $context),
                 'context' => $context,
             ];
             $event += array_filter(['user_id' => $userId, 'device_id' => $deviceId, 'session_id' => $sessionId], static fn (?string $v): bool => $v !== null);
 
-            $hooked = Hooks::run($this->o->beforeTrack, $event);
+            $hooked = $this->hooked($this->o->beforeTrack, $event);
             if ($hooked['value'] === null) {
                 $this->drop('before_send', 'event');
                 if ($hooked['threw'] !== null) {
@@ -251,8 +255,8 @@ final class Client
 
                 return;
             }
-            $final = $this->o->beforeTrack !== [] ? $this->renormalizeEvent($name, $hooked['value']) : $hooked['value'];
-            if (!$this->dispatcher->events->push('event', $final)) {
+            $final = $raw ? $this->renormalizeEvent($name, $hooked['value']) : $hooked['value'];
+            if (!$this->dispatcher->push($this->dispatcher->events, 'event', $final)) {
                 $this->drop('before_send', 'event');
                 $this->logger->warn("\"{$name}\" was dropped: beforeTrack returned something that cannot be sent (a resource, NAN or INF, or not an array)");
 
@@ -319,7 +323,7 @@ final class Client
                     $entry[$op] = $values;
                 }
             }
-            $this->dispatcher->events->push('identify', $entry);
+            $this->dispatcher->push($this->dispatcher->events, 'identify', $entry);
             $this->afterCapture();
         });
     }
@@ -497,7 +501,7 @@ final class Client
 
                 return;
             }
-            $hooked = Hooks::run($this->o->beforeBreadcrumb, $shaped);
+            $hooked = $this->hooked($this->o->beforeBreadcrumb, $shaped);
             if ($hooked['value'] !== null) {
                 $this->scopes->current()->addBreadcrumb($hooked['value']);
             }
@@ -625,7 +629,7 @@ final class Client
             }
             $kind = \is_int($options['kind'] ?? null) && $options['kind'] >= 1 && $options['kind'] <= 5 ? $options['kind'] : Span::INTERNAL;
             $start = \is_float($options['start'] ?? null) || \is_int($options['start'] ?? null) ? (float) $options['start'] : microtime(true);
-            $span = new Span($trace->id, Ids::spanId(), $scope->spanId() ?? $trace->remoteParent, Bytes::truncate(Input::text($name) ?? 'span', 255), $kind, $trace->sampled, $recording, $start, $this->spanEnded(...));
+            $span = new Span($trace->id, Ids::spanId(), $scope->spanId() ?? $trace->remoteParent, Bytes::truncate(Input::text($name) ?? 'span', LogRecord::MAX_NAME_BYTES + Redactor::SLACK_BYTES), $kind, $trace->sampled, $recording, $start, $this->spanEnded(...));
 
             foreach (Input::map($options['attributes'] ?? null) ?? [] as $key => $value) {
                 if (\is_scalar($value)) {
@@ -708,7 +712,12 @@ final class Client
         return $this->guarded(function () use ($map, $scope): Span {
             $method = strtoupper(Input::text($map['method'] ?? null) ?? 'GET');
             $path = Input::text($map['path'] ?? null) ?? '/';
-            $scope->setRequest(['method' => $method, 'url' => $path, 'headers' => Propagation::headers($map['headers'] ?? [])]);
+            $headers = Propagation::headers($map['headers'] ?? []);
+            $scope->setRequest(['method' => $method, 'url' => $path, 'headers' => $headers]);
+            // An uptime check every minute would be 1,440 traces a day. Its errors are still captured.
+            if (Privacy::isBot($headers['user-agent'] ?? '')) {
+                $scope->trace()->sampled = false;
+            }
             $span = $this->openSpan($method, ['kind' => Span::SERVER, 'attributes' => array_filter([
                 'http.request.method' => $method,
                 'url.path' => Privacy::path($path),
@@ -825,70 +834,129 @@ final class Client
     // Heartbeats ------------------------------------------------------------------------------------
 
     /**
-     * Report a run of a heartbeat monitor: `start`, `ok`, `fail` or an exit code (0 is success).
-     * Bounded by 5 s (or a lower `requestTimeoutMs`), never throws, and a failed ping is logged.
-     * When the host gave no answer, pings in the next minute are skipped rather than waited on.
+     * One check-in for a heartbeat. Queued, never sent in-line: it goes with the next flush, so the
+     * job it reports on never waits for it.
      *
-     * @param string                               $token   the monitor's secret token
-     * @param string|int                           $status
-     * @param array{runId?: string, body?: string} $options `runId` pairs a start with its finish
+     * @param string                                                                                                                $handle  the heartbeat's handle, or a 32-hex ping token
+     * @param 'start'|'ok'|'fail'|int                                                                                               $status  an exit code is `ok` for 0, else `fail`
+     * @param array{runId?: string, durationMs?: int|float, output?: string, eventId?: string|null, monitor?: array<string, mixed>} $options `monitor` creates or updates the heartbeat: `name`, `schedule` or `interval_seconds`, `timezone`, `grace`
      */
-    public function checkIn(mixed $token, mixed $status = 'ok', mixed $options = []): void
+    public function checkIn(mixed $handle, mixed $status = 'ok', mixed $options = []): void
     {
-        $this->guarded(function () use ($token, $status, $options): void {
-            if ($this->closed || $this->o->inert !== null) {
+        $this->guarded(function () use ($handle, $status, $options): void {
+            if (!$this->ready('checkIn')) {
                 return;
             }
-            $token = Input::text($token) ?? '';
-            $signal = match (true) {
-                $status === 'ok' || $status === null => '',
-                $status === 'start' || $status === 'fail' => $status,
-                \is_int($status) && $status >= 0 && $status <= 255 => (string) $status,
-                default => null,
-            };
-            if (preg_match('/^[A-Za-z0-9_-]{1,128}$/', $token) !== 1 || $signal === null) {
-                $this->logger->warn('checkIn() needs a token and start, ok, fail or an exit code from 0 to 255; nothing was sent');
+            if (!$this->o->heartbeats) {
+                $this->logger->debug('heartbeats is off, as it is in a development or test environment unless set; no check-in was sent');
 
                 return;
+            }
+            $id = Input::text($handle) ?? '';
+            $token = preg_match('/^[0-9a-f]{32}$/', $id) === 1;
+            if (!$token && preg_match('/^[a-z0-9_-]{1,64}$/', $id) !== 1) {
+                $this->logger->warn('checkIn() needs a handle of lowercase letters, digits, _ and -, up to 64; '.Input::describe($handle).' was ignored');
+
+                return;
+            }
+            if (!$this->pings->knows($id)) {
+                return;
+            }
+            if (!$token && !$this->o->secretKey) {
+                $this->logger->warn('a check-in by handle needs the secret key (tsl_sk_…); nothing was sent');
+
+                return;
+            }
+            // An exit code is never clamped or wrapped: -1 must not become success, nor 256 become 0.
+            $code = \is_int($status) && $status >= 1 && $status <= 255 ? $status : null;
+            $state = match (true) {
+                $status === 0, $status === 'ok', $status === null => 'ok',
+                $status === 'start' => 'start',
+                default => 'fail',
+            };
+            if (\is_string($status) && !\in_array($status, ['start', 'ok', 'fail'], true)) {
+                $this->logger->warn('checkIn(): '.Input::describe($status).' is not start, ok, fail or an exit code; sent as fail');
             }
             $options = Input::map($options) ?? [];
             $runId = Input::text($options['runId'] ?? null);
-            $url = $this->o->host.'/v1/check-ins/'.$token.($signal === '' ? '' : '/'.$signal);
-            if ($runId !== null && preg_match('/^[A-Za-z0-9-]{1,36}$/', $runId) === 1) {
-                $url .= '?rid='.$runId;
-            }
-            if (microtime(true) < $this->pingsDownUntil) {
-                $this->logger->warn('a heartbeat ping was skipped: the host did not answer the last one, and a scheduled task does not wait on it again for a minute');
+            $runId = $runId !== null && preg_match('/^[A-Za-z0-9-]{1,36}$/', $runId) === 1 ? $runId : null;
+            $output = Input::text($options['output'] ?? $options['body'] ?? null) ?? '';
+            // The tail is kept, where the line that failed is. Redacted with room to spare, then cut on a character.
+            $wide = Heartbeats::MAX_OUTPUT_BYTES + Redactor::SLACK_BYTES;
+            $output = $output === '' ? '' : Bytes::tail($this->normalizer->string(Bytes::tail($output, $wide), $wide), Heartbeats::MAX_OUTPUT_BYTES);
 
-                return;
+            if ($token) {
+                $this->pings->token($id, $state === 'ok' ? '' : (string) ($code ?? $state), $runId, $output);
+            } else {
+                $duration = $options['durationMs'] ?? null;
+                $monitor = Input::map($options['monitor'] ?? null);
+                $trace = $this->traceIds($this->scopes->current());
+                $this->pings->handle($id, array_filter([
+                    'handle' => $id,
+                    'status' => $state,
+                    'runId' => $runId,
+                    'durationMs' => (\is_int($duration) || \is_float($duration)) && $duration >= 0 && is_finite($duration) ? (int) round($duration) : null,
+                    'exitCode' => $code,
+                    'output' => $output === '' ? null : $output,
+                    'environment' => $this->o->environment,
+                    'release' => $this->o->release ?: null,
+                    'traceId' => $trace['trace_id'],
+                    'spanId' => $trace['span_id'],
+                    'eventId' => Input::text($options['eventId'] ?? null),
+                    'monitor' => $monitor === null || $monitor === [] ? null : $this->normalizer->normalize($monitor),
+                ], static fn (mixed $v): bool => $v !== null));
             }
-            $body = Bytes::truncate(Input::text($options['body'] ?? null) ?? '', self::MAX_CHECK_IN_BODY_BYTES);
-            try {
-                $response = $this->o->transport->send($url, ['Content-Type' => 'text/plain', 'User-Agent' => Version::LIB.'/'.Version::VERSION], $body, min(self::CHECK_IN_TIMEOUT_MS, $this->o->requestTimeoutMs));
-            } catch (\Throwable) {
-                $response = Response::none();
-            }
-            if ($response->status === 0) {
-                $this->pingsDownUntil = microtime(true) + 60;
-            }
-            if ($response->status < 200 || $response->status >= 300) {
-                $this->logger->warn('a heartbeat ping was not accepted ('.($response->status === 0 ? 'no answer' : 'HTTP '.$response->status).')');
-            }
+            $this->afterCapture();
         });
     }
 
     /**
-     * Send `start`, run $work, then `ok`, or `fail` with the error's message when it throws, which
-     * goes on through. Returns what $work returns.
+     * The names a framework holds as secret (Laravel's `$dontFlash`, Symfony's form-login
+     * `password_parameter`), added to `redactedKeys` with the meaning they have there: the exact name.
+     *
+     * @internal
+     *
+     * @param array<array-key, mixed> $names
+     */
+    public function redactKeys(array $names): void
+    {
+        $this->redactor->addKeys(array_map(static fn (string $name): string => '/^'.preg_quote($name, '/').'$/', array_values(array_filter($names, static fn (mixed $n): bool => \is_string($n) && $n !== ''))));
+    }
+
+    /**
+     * The handle a scheduler hook checks a job in as: its name, lowercased, each run of other characters
+     * one `-`. Null, with one warning, for a job that runs more often than a heartbeat's shortest schedule.
+     *
+     * @internal
+     */
+    public function handleFor(string $name, bool $subMinute = false): ?string
+    {
+        if ($subMinute) {
+            if (!isset($this->skipped[$name]) && $this->o->heartbeats) {
+                $this->skipped[$name] = true;
+                $this->logger->warn("the scheduled task {$name} runs more often than once a minute, the shortest schedule a heartbeat has; it is not checked in");
+            }
+
+            return null;
+        }
+
+        return substr((string) preg_replace('/[^a-z0-9_-]+/', '-', strtolower($name)), 0, 64);
+    }
+
+    /**
+     * Send `start`, run $work, then `ok`, or `fail` with the error's type and message when it throws.
+     * What it throws is captured once, tagged with the handle and the run, and goes on through.
+     * Returns what $work returns.
      *
      * @template T
      *
-     * @param string        $token
-     * @param callable(): T $work
+     * @param string                                $handle
+     * @param callable(): T                         $work
+     * @param array{monitor?: array<string, mixed>} $options `monitor` rides on the start
      *
      * @return T|null
      */
-    public function withHeartbeat(mixed $token, mixed $work): mixed
+    public function withHeartbeat(mixed $handle, mixed $work, mixed $options = []): mixed
     {
         if (!\is_callable($work)) {
             $this->logger->warn('withHeartbeat() needs a callable; '.Input::describe($work).' was not run');
@@ -896,16 +964,60 @@ final class Client
             return null;
         }
         $run = Ids::uuidv7();
-        $this->checkIn($token, 'start', ['runId' => $run]);
+        $started = hrtime(true);
+        $elapsed = static fn (): float => (hrtime(true) - $started) / 1e6;
+        $monitor = Input::map(\is_array($options) ? ($options['monitor'] ?? null) : null);
+        $this->checkIn($handle, 'start', ['runId' => $run] + ($monitor === null ? [] : ['monitor' => $monitor]));
         try {
             $result = $work();
         } catch (\Throwable $error) {
-            $this->checkIn($token, 'fail', ['runId' => $run, 'body' => $error->getMessage()]);
+            $id = Input::text($handle) ?? '';
+            // A token is a credential and never a tag.
+            $eventId = $this->captureException($error, ['tags' => (preg_match('/^[0-9a-f]{32}$/', $id) === 1 ? [] : ['heartbeat.handle' => $id]) + ['heartbeat.run_id' => $run]]);
+            $this->checkIn($handle, 'fail', ['runId' => $run, 'durationMs' => $elapsed(), 'output' => explode("\0", $error::class, 2)[0].': '.$error->getMessage(), 'eventId' => $eventId ?: null]);
             throw $error;
         }
-        $this->checkIn($token, 'ok', ['runId' => $run]);
+        $this->checkIn($handle, 'ok', ['runId' => $run, 'durationMs' => $elapsed()]);
 
         return $result;
+    }
+
+    /**
+     * For a worker that runs for good: `ok` now, and again every `intervalMs` (60,000; at least
+     * 30,000) while the worker keeps running. The same handle gives the same heartbeat.
+     *
+     * @param string                  $handle
+     * @param array{intervalMs?: int} $options
+     */
+    public function startHeartbeat(mixed $handle, mixed $options = []): Heartbeat
+    {
+        return $this->guarded(function () use ($handle, $options): Heartbeat {
+            $this->forked();
+            $id = Input::text($handle) ?? '';
+            $beat = $this->beats[$id] ?? null;
+            if ($beat !== null && !$beat->isStopped()) {
+                return $beat;
+            }
+            $interval = \is_array($options) && (\is_int($options['intervalMs'] ?? null) || \is_float($options['intervalMs'] ?? null)) ? (float) $options['intervalMs'] : 60_000.0;
+            $beat = $this->beats[$id] = new Heartbeat(max(30.0, $interval / 1000), $this->o->clock->now(), fn () => $this->guarded($this->beat(...)));
+            $this->beat();
+
+            return $beat;
+        }) ?? new Heartbeat(60.0, \INF, static function (): void {});
+    }
+
+    /** Send the pings of started heartbeats that are due. */
+    private function beat(): void
+    {
+        if ($this->beats === [] || $this->closed) {
+            return;
+        }
+        $now = $this->o->clock->now();
+        foreach ($this->beats as $handle => $beat) {
+            if ($beat->due($now)) {
+                $this->checkIn($handle, 'ok');
+            }
+        }
     }
 
     // Scopes ----------------------------------------------------------------------------------------
@@ -1054,10 +1166,58 @@ final class Client
                 Handlers::reportSurvived(error_get_last());
             }
             $this->forked();
-            $this->lastFlush = microtime(true);
+            $this->lastFlush = $this->o->clock->now();
 
-            return $this->dispatcher->flush($this->deadline($timeoutMs));
+            return $this->send($this->deadline($timeoutMs));
         }, false);
+    }
+
+    /**
+     * Send the check-ins that are waiting now, within `requestTimeoutMs`, and nothing else.
+     *
+     * @internal for scheduler hooks, which run beside the task and not inside it
+     */
+    public function sendCheckIns(): void
+    {
+        $this->guarded(function (): void {
+            if ($this->o->inert === null && !$this->closed) {
+                $this->pings->flush($this->o->clock->now() + $this->o->requestTimeoutMs / 1000);
+            }
+        });
+    }
+
+    /**
+     * Run a `before*` hook. What a hook captures is queued as it is, past the hooks, and sends nothing:
+     * a hook that tracks would otherwise call itself for ever.
+     *
+     * @param list<callable> $hooks
+     *
+     * @return array{value: mixed, threw: \Throwable|null}
+     */
+    private function hooked(array $hooks, mixed $value): array
+    {
+        if ($this->inHook || $hooks === []) {
+            return ['value' => $value, 'threw' => null];
+        }
+        $this->inHook = true;
+        try {
+            return Hooks::run($hooks, $value);
+        } finally {
+            $this->inHook = false;
+        }
+    }
+
+    /** Records first, errors ahead of the rest, then the check-ins in the order they were made. */
+    private function send(float $deadline): bool
+    {
+        // Called from a hook, the logger or the transport, the SDK never re-enters its own sender.
+        if ($this->inHook || $this->logger->isEmitting() || $this->dispatcher->isSending()) {
+            return false;
+        }
+        $this->beat();
+        $records = $this->dispatcher->flush($deadline);
+
+        return $this->pings->flush($deadline) && $records;
     }
 
     /**
@@ -1078,7 +1238,7 @@ final class Client
 
         return $this->closeResult = $this->guarded(function () use ($timeoutMs): bool {
             try {
-                return $this->dispatcher->flush($this->deadline($timeoutMs)) && $this->dispatcher->pending() === 0;
+                return $this->send($this->deadline($timeoutMs)) && $this->dispatcher->pending() === 0;
             } finally {
                 $left = $this->dispatcher->pending();
                 if ($left > 0) {
@@ -1109,7 +1269,7 @@ final class Client
             if ($kind === 'exception' && $details['error'] instanceof \Throwable) {
                 $this->captureException($details['error'], ['mechanism' => 'uncaught', 'handled' => false]);
                 // The script ends here; the shutdown flush may never get its turn.
-                $this->dispatcher->flush($this->deadline());
+                $this->send($this->deadline());
 
                 return;
             }
@@ -1137,7 +1297,7 @@ final class Client
             if ($kind === 'fatal') {
                 // No stack survives a fatal error; the location is all PHP keeps, so the frame is synthetic.
                 $this->emit(ExceptionBuilder::fromMessage($message, $this->exceptions->frames([], $file, $line), Handlers::typeName($type)), true, 'uncaught', false, [], 'fatal');
-                $this->dispatcher->flush($this->deadline());
+                $this->send($this->deadline());
             }
         });
     }
@@ -1147,7 +1307,17 @@ final class Client
         if (!$this->ready('log')) {
             return;
         }
-        $text = Input::text($message);
+        $attributes = $this->arrayArgument('log', 'attributes', $attributes);
+        // A map as the message is its attributes, and an error is its type and message: never a language's own rendering of either.
+        if ($message instanceof \Throwable) {
+            $attributes += ['exception' => $message];
+            $text = explode("\0", $message::class, 2)[0].': '.$message->getMessage();
+        } elseif (\is_array($message)) {
+            $attributes += Input::map($message) ?? [];
+            $text = $this->logRecords->json($message);
+        } else {
+            $text = Input::text($message);
+        }
         if ($text === null) {
             $this->logger->warn('log() needs text; '.Input::describe($message).' was ignored');
 
@@ -1158,7 +1328,6 @@ final class Client
             $this->logger->warn('log(): '.Input::describe($level).' is not a log level; sent as info');
             $severity = 'info';
         }
-        $attributes = $this->arrayArgument('log', 'attributes', $attributes);
         $options = $this->arrayArgument('log', 'options', $options);
 
         $exception = $attributes['exception'] ?? null;
@@ -1166,19 +1335,23 @@ final class Client
         if ($exception instanceof \Throwable && LogRecord::SEVERITY[$severity] >= LogRecord::SEVERITY['error'] && !isset($this->reported[$exception->getPrevious() ?? $exception])) {
             $this->captureException($exception, ['mechanism' => 'logger']);
         }
-        if (!$this->o->logs || !$this->o->secretKey || $this->dispatcher->otlpStopped()) {
+        if (!$this->o->logs || !$this->o->secretKey || $this->dispatcher->otlpStopped() || $this->o->logLevel === null || LogRecord::SEVERITY[$severity] < $this->o->logLevel) {
             return;
         }
-        if ($this->dispatcher->logsFull()) {
-            $this->logger->warn('the log queue is full; the oldest lines are dropped until the server takes some');
+        // Before anything is built: a storm of lines must cost next to nothing.
+        if ($this->logValve?->take() === false) {
+            $this->drop('ratelimit', 'log');
+            $this->logger->warn("more than {$this->o->maxLogsPerSecond} log lines a second; dropping until the valve refills");
+
+            return;
         }
         $channel = Bytes::truncate(Input::text($options['channel'] ?? null) ?? '', LogRecord::MAX_KEY_BYTES);
         $time = $options['timestamp'] ?? null;
         $scope = $this->scopes->current();
         $record = $this->logRecords->build($severity, $text, $attributes, $this->identity(), $this->traceIds($scope), $time instanceof \DateTimeInterface ? $time : null);
 
-        $hooked = Hooks::run($this->o->beforeSendLog, $record);
-        if ($hooked['value'] === null || !$this->dispatcher->logs->push('log', $hooked['value'], $channel === '' ? Version::LIB : $channel)) {
+        $hooked = $this->hooked($this->o->beforeSendLog, $record);
+        if ($hooked['value'] === null || !\is_array($hooked['value']) || !$this->dispatcher->push($this->dispatcher->logs, 'log', $this->logRecords->finish($hooked['value']), $channel === '' ? Version::LIB : $channel)) {
             $this->drop($hooked['value'] === null ? 'before_send' : 'invalid', 'log');
 
             return;
@@ -1204,10 +1377,10 @@ final class Client
                 return;
             }
             $attributes = [];
-            foreach ($this->logRecords->redact($span->attributes()) + $this->identity() as $key => $value) {
-                $attributes[] = ['key' => $key, 'value' => LogRecord::attribute($key, $value)];
+            foreach ($this->logRecords->values($span->attributes()) + $this->identity() as $key => $value) {
+                $attributes[] = ['key' => $key, 'value' => LogRecord::attribute($value)];
             }
-            $status = $span->isError() ? ['code' => 2, 'message' => Bytes::truncate(Scrub::capped($span->errorMessage(), 1024), 1024)] : ['code' => 0];
+            $status = $span->isError() ? ['code' => 2, 'message' => Bytes::truncate($span->errorMessage(), 2048)] : ['code' => 0];
             $record = array_filter([
                 'traceId' => $span->traceId,
                 'spanId' => $span->spanId,
@@ -1220,8 +1393,8 @@ final class Client
                 'status' => $status,
             ], static fn (mixed $v): bool => $v !== null);
 
-            $hooked = Hooks::run($this->o->beforeSendSpan, $record);
-            if ($hooked['value'] === null || !$this->dispatcher->spans->push('span', $hooked['value'])) {
+            $hooked = $this->hooked($this->o->beforeSendSpan, $record);
+            if ($hooked['value'] === null || !\is_array($hooked['value']) || !$this->dispatcher->push($this->dispatcher->spans, 'span', $this->logRecords->finish($hooked['value']))) {
                 $this->drop($hooked['value'] === null ? 'before_send' : 'invalid', 'span');
 
                 return;
@@ -1242,8 +1415,8 @@ final class Client
             return;
         }
         $this->forked();
-        $this->dispatcher->flush($this->deadline());
-        $left = $this->dispatcher->pending();
+        $this->send($this->deadline());
+        $left = $this->dispatcher->pending() + $this->pings->count();
         if ($left > 0) {
             $this->logger->warn("{$left} record(s) were not delivered before {$when}");
         }
@@ -1302,7 +1475,7 @@ final class Client
             return '';
         }
 
-        $id = Ids::hexId();
+        $id = $this->eventId($hint) ?? Ids::hexId();
         $trace = $this->traceIds($scope);
         $context = array_replace($this->context, $scope->context(), \is_array($hint['context'] ?? null) ? $hint['context'] : []);
         if ($scope->route() !== null) {
@@ -1315,11 +1488,11 @@ final class Client
             'exceptions' => $exceptions,
             'mechanism' => ['type' => $mechanism, 'handled' => $handled, 'synthetic' => $synthetic],
             'environment' => $this->o->environment,
-            'context' => $this->normalizer->normalize($context),
+            'context' => $this->normalizer->normalize($context, null, true),
             'trace_id' => $trace['trace_id'],
         ];
         $event += array_filter(['span_id' => $trace['span_id'], 'user_id' => $userId, 'device_id' => $deviceId, 'session_id' => $sessionId, 'release' => $this->o->release ?: null], static fn (?string $v): bool => $v !== null);
-        $tags = $this->normalizer->tags(array_replace($scope->tags(), \is_array($hint['tags'] ?? null) ? $hint['tags'] : []), fn (string $key) => $this->logger->warn("tag \"{$key}\" dropped: at most ".Limits::MAX_TAGS.' tags'));
+        $tags = $this->normalizer->tags(array_replace($scope->tags(), \is_array($hint['tags'] ?? null) ? $hint['tags'] : []), fn (string $key) => $this->logger->warn("tag \"{$key}\" dropped: at most ".Limits::MAX_TAGS.' tags'), true);
         if ($tags !== []) {
             $event['tags'] = $tags;
         }
@@ -1338,7 +1511,7 @@ final class Client
             );
         }
 
-        $hooked = Hooks::run($this->o->beforeSend, $event);
+        $hooked = $this->hooked($this->o->beforeSend, $event);
         if ($hooked['value'] === null) {
             $this->drop('before_send', 'error');
             if ($hooked['threw'] !== null) {
@@ -1347,8 +1520,7 @@ final class Client
 
             return '';
         }
-        $final = $this->o->beforeSend !== [] ? $this->renormalizeError($hooked['value']) : $hooked['value'];
-        if (!$this->dispatcher->errors->push('error', $final)) {
+        if (!$this->dispatcher->push($this->dispatcher->errors, 'error', $this->finishError($hooked['value']))) {
             $this->drop('before_send', 'error');
             $this->logger->warn('an error was dropped: beforeSend returned something that cannot be sent (a resource, NAN or INF, or not an array)');
 
@@ -1397,7 +1569,7 @@ final class Client
                 $this->linked = [];
             }
             $this->linked[$device] = $id;
-            $this->dispatcher->events->push('identify', ['user_id' => $id, 'device_id' => $device]);
+            $this->dispatcher->push($this->dispatcher->events, 'identify', ['user_id' => $id, 'device_id' => $device]);
         }
 
         return $id;
@@ -1442,7 +1614,7 @@ final class Client
         }
         if (\is_array($request['headers'] ?? null)) {
             $headers = [];
-            foreach (Privacy::headers($request['headers'], $this->o->sendDefaultPii, $this->o->redactedKeys) as $name => $value) {
+            foreach (Privacy::headers($request['headers'], $this->o->sendDefaultPii, $this->normalizer, $this->o->requestHeaders) as $name => $value) {
                 if (\count($headers) >= 50) {
                     break;
                 }
@@ -1478,20 +1650,15 @@ final class Client
         $onError = $this->o->onError;
 
         return new Dispatcher(
-            transport: $this->o->transport,
-            logger: $this->logger,
-            host: $this->o->host,
-            key: $this->o->key,
-            maxQueueSize: $this->o->maxQueueSize,
-            maxPendingErrors: self::PENDING_ERRORS,
-            maxQueueBytes: self::QUEUE_BYTES,
-            maxPendingErrorBytes: self::ERROR_QUEUE_BYTES,
-            gzip: $this->o->gzip,
-            requestTimeoutMs: $this->o->requestTimeoutMs,
-            onBilling: $onError === null ? null : static function () use ($onError): void {
+            $this->o,
+            $this->logger,
+            self::PENDING_ERRORS,
+            $onError === null ? null : static function () use ($onError): void {
                 $onError(new \RuntimeException('tasalio: the monthly cap was reached; sending is paused'));
             },
-            resource: $this->resource,
+            $this->resource,
+            // A worker or a script remembers its own holds. A web request has only what the last one left.
+            \PHP_SAPI === 'cli' || \PHP_SAPI === 'phpdbg' || $this->o->inert !== null ? null : new SharedHold($this->o->host, $this->o->key),
         );
     }
 
@@ -1502,6 +1669,8 @@ final class Client
         if ($pid !== $this->pid) {
             $this->pid = $pid;
             $this->dispatcher = $this->newDispatcher();
+            $this->pings = new Heartbeats($this->o, $this->logger);
+            $this->beats = [];
         }
     }
 
@@ -1564,10 +1733,10 @@ final class Client
         $due = $this->dispatcher->events->count() >= $this->o->flushAt
             || $this->dispatcher->errors->count() >= $this->o->flushAt
             || $this->dispatcher->otlpDue()
-            || (microtime(true) - $this->lastFlush) * 1000 >= $this->o->flushIntervalMs;
+            || ($this->o->clock->now() - $this->lastFlush) * 1000 >= $this->o->flushIntervalMs;
         if ($due) {
-            $this->lastFlush = microtime(true);
-            $this->dispatcher->flush($this->deadline());
+            $this->lastFlush = $this->o->clock->now();
+            $this->send($this->deadline());
         }
     }
 
@@ -1575,7 +1744,7 @@ final class Client
     {
         $ms = \is_int($timeoutMs) && $timeoutMs > 0 ? $timeoutMs : $this->o->shutdownTimeoutMs;
 
-        return microtime(true) + $ms / 1000;
+        return $this->o->clock->now() + $ms / 1000;
     }
 
     /**
@@ -1634,7 +1803,38 @@ final class Client
         ));
     }
 
-    /** A hook may have added anything. Its output meets the same limits the SDK's own did. */
+    /**
+     * @return \Closure(string, string): void
+     */
+    private function propertyWarning(string $name): \Closure
+    {
+        return fn (string $key, string $reason) => $this->logger->warn("property \"{$key}\" on \"{$name}\" was ".match ($reason) {
+            'truncated' => 'truncated',
+            'depth' => 'flattened past depth '.Limits::MAX_DEPTH,
+            default => 'dropped: too many properties',
+        });
+    }
+
+    /**
+     * The caller's own id for a record, sent as given so a retry of theirs de-duplicates.
+     *
+     * @param array<array-key, mixed> $options
+     */
+    private function eventId(array $options): ?string
+    {
+        $id = $options['eventId'] ?? null;
+        if ($id === null) {
+            return null;
+        }
+        if (\is_string($id) && preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i', $id) === 1) {
+            return $id;
+        }
+        $this->logger->warn('eventId must be a UUID; '.Input::describe($id).' was ignored and one was generated');
+
+        return null;
+    }
+
+    /** What `beforeTrack` returned, which may be anything: redacted, and cut to the limits the server enforces. */
     private function renormalizeEvent(string $name, mixed $event): mixed
     {
         if (!\is_array($event)) {
@@ -1645,22 +1845,72 @@ final class Client
             $event['context'] = $context;
         }
         if (\is_array($event['payload'] ?? null)) {
-            $event['payload'] = $this->capProperties($name, $this->normalizer->normalize($event['payload']), $context);
+            $event['payload'] = $this->capProperties($name, $this->normalizer->normalize($event['payload'], $this->propertyWarning($name)), $context);
         }
 
         return $event;
     }
 
-    private function renormalizeError(mixed $event): mixed
+    /**
+     * An error as `beforeSend` left it: every string redacted, then cut. The message, the raw stack,
+     * source lines, context, tags, breadcrumbs and the request all pass through here, hook or no hook.
+     */
+    private function finishError(mixed $event): mixed
     {
         if (!\is_array($event)) {
             return $event;
         }
+        $n = $this->normalizer;
+        $line = static fn (mixed $text): string => $n->string(\is_string($text) ? $text : '', ExceptionBuilder::MAX_LINE_BYTES);
+        $frame = static function (mixed $frame) use ($line): mixed {
+            if (!\is_array($frame) || !isset($frame['context_line'])) {
+                return $frame;
+            }
+            $frame['context_line'] = $line($frame['context_line']);
+            foreach (['pre_context', 'post_context'] as $side) {
+                if (\is_array($frame[$side] ?? null)) {
+                    $frame[$side] = array_map($line, array_values($frame[$side]));
+                }
+            }
+
+            return $frame;
+        };
+        if (\is_array($event['exceptions'] ?? null)) {
+            $event['exceptions'] = array_map(static function (mixed $exception) use ($n, $frame): mixed {
+                if (!\is_array($exception)) {
+                    return $exception;
+                }
+                if (\is_string($exception['value'] ?? null)) {
+                    $exception['value'] = $n->string($exception['value'], Limits::MAX_MESSAGE_BYTES);
+                }
+                if (\is_string($exception['stack_raw'] ?? null)) {
+                    $exception['stack_raw'] = $n->string($exception['stack_raw'], Limits::MAX_STACK_RAW_BYTES);
+                }
+                if (\is_array($exception['stack'] ?? null)) {
+                    $exception['stack'] = array_map($frame, $exception['stack']);
+                }
+
+                return $exception;
+            }, $event['exceptions']);
+        }
         if (\is_array($event['context'] ?? null)) {
-            $event['context'] = $this->normalizer->normalize($event['context']);
+            $event['context'] = $n->normalize($event['context']);
         }
         if (\is_array($event['tags'] ?? null)) {
-            $event['tags'] = $this->normalizer->tags($event['tags']);
+            $event['tags'] = $n->tags($event['tags']);
+        }
+        if (\is_array($event['breadcrumbs'] ?? null)) {
+            $event['breadcrumbs'] = array_values(array_filter(array_map(static fn (mixed $crumb): ?array => Breadcrumbs::shape($crumb, $n), $event['breadcrumbs'])));
+        }
+        $request = $event['request'] ?? null;
+        if (\is_array($request)) {
+            if (\is_string($request['url'] ?? null)) {
+                $request['url'] = $n->string($request['url'], 1024);
+            }
+            if (\is_array($request['headers'] ?? null)) {
+                $request['headers'] = array_map(static fn (mixed $value): mixed => \is_string($value) ? $n->string($value, 1024) : $value, $request['headers']);
+            }
+            $event['request'] = $request;
         }
 
         return $event;

@@ -38,14 +38,14 @@ final class Input
         return null;
     }
 
-    /** A tag's value: text, or a boolean spelled out. */
+    /** A tag's value: text, or a boolean spelled out. Data, so an object is never asked what it reads as. */
     public static function tagValue(mixed $value): ?string
     {
         if (\is_bool($value)) {
             return $value ? 'true' : 'false';
         }
 
-        return self::text($value);
+        return \is_object($value) ? null : self::text($value);
     }
 
     /**

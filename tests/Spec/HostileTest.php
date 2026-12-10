@@ -20,34 +20,20 @@ use Tasalio\Tests\Support\HostileRunner;
  */
 final class HostileTest extends TestCase
 {
-    /** Cases this SDK does not run, and why. Anything else in the fixture runs. */
-    private const SKIPPED = [
-        'a key the SDK refuses: inert, logged once, never thrown' => 'capability browser: this SDK runs common and server',
-        'globals that cannot be patched' => 'frozenGlobals: the SDK patches no globals in PHP',
-    ];
-
-    private const EXECUTED = 26;
+    /** The cases of the fixture that `tasalio-spec.json`'s capabilities cover. Every one of them runs. */
+    private const EXECUTED = 37;
 
     /**
      * @return array<string, array{0: array<string, mixed>}>
      */
     public static function cases(): array
     {
-        return array_filter(SpecFile::cases('fixtures/hostile.json'), static fn (array $row): bool => HostileRunner::skipReason($row[0]) === null);
+        return SpecFile::cases('fixtures/hostile.json');
     }
 
-    public function testEveryCaseRunsOrIsSkippedForAStatedReason(): void
+    public function testEveryCaseRuns(): void
     {
         self::assertSame(1, SpecFile::load('fixtures/hostile.json')['version'] ?? null);
-
-        $skipped = [];
-        foreach (SpecFile::cases('fixtures/hostile.json') as $name => [$case]) {
-            $reason = HostileRunner::skipReason($case);
-            if ($reason !== null) {
-                $skipped[$name] = $reason;
-            }
-        }
-        self::assertSame(self::SKIPPED, $skipped);
         self::assertCount(self::EXECUTED, self::cases());
     }
 

@@ -32,9 +32,10 @@ final class PrivacyTest extends TestCase
         $client = new Client([
             'key' => 'tsl_sk_test', 'transport' => $transport, 'autoFlush' => false, 'tracesSampleRate' => 1.0, 'logger' => static function (): void {},
             'sendDefaultPii' => $case['sendDefaultPii'] ?? false, 'redactedKeys' => $case['redactedKeys'] ?? [],
+            'redactValues' => $case['redactValues'] ?? [], 'redactEnvValues' => false,
         ]);
         $in = $case['in'];
-        $out = $case['out'];
+        $out = $case['out'] ?? null;
 
         switch ($case['kind']) {
             case 'headers':
@@ -54,9 +55,35 @@ final class PrivacyTest extends TestCase
                 self::assertSame($out, Wire::get($transport->records('/v1/errors', 'errors'), 0, 'request', 'url'));
                 self::assertSame($out, Wire::attribute($transport->spans()[0] ?? null, 'url.path'));
                 break;
-            default:
+            case 'text':
+                self::assertIsString($in);
+                $client->track('seen', ['v' => $in]);
+                $client->addBreadcrumb(['message' => $in]);
+                $client->setTag('t', $in);
+                $client->captureException(new \RuntimeException($in));
+                $client->log('info', $in);
+                $client->startSpan($in, static fn (): null => null);
+                $client->flush();
+                $error = $transport->records('/v1/errors', 'errors')[0] ?? null;
+                self::assertSame($out, Wire::get($transport->records('/v1/batch', 'batch'), 0, 'payload', 'v'));
+                self::assertSame($out, Wire::get($error, 'exceptions', 0, 'value'));
+                self::assertSame($out, Wire::get($error, 'breadcrumbs', 0, 'message'));
+                self::assertSame($out, Wire::get($error, 'tags', 't'));
+                self::assertSame($out, Wire::get($transport->logs()[0] ?? null, 'body', 'stringValue'));
+                self::assertSame($out, Wire::get($transport->spans()[0] ?? null, 'name'));
+                break;
+            case 'key':
+                self::assertIsString($in);
+                $client->track('seen', [$in => 'kept']);
+                $client->flush();
+                self::assertSame($case['filtered'] === true ? '[Filtered]' : 'kept', Wire::get($transport->records('/v1/batch', 'batch'), 0, 'payload', $in));
+                break;
+            case 'url':
                 self::assertIsString($in);
                 self::assertSame($out, Privacy::url($in));
+                break;
+            default:
+                self::fail('an unknown kind of case: '.json_encode($case['kind']));
         }
     }
 }

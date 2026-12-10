@@ -48,6 +48,7 @@ use Tasalio\Tests\Support\Wire;
 final class LaravelTest extends TestCase
 {
     private static int $sentDuringRequest = -1;
+    private static int $stackDepth = 0;
     private RecordingTransport $transport;
     private Application $app;
 
@@ -69,6 +70,7 @@ final class LaravelTest extends TestCase
                         Container::getInstance()->make(Client::class)->setUser(request()->string('user')->toString());
                     }
                     DB::select('select ? as id', [$id]);
+                    self::$stackDepth = \count(debug_backtrace(\DEBUG_BACKTRACE_IGNORE_ARGS));
                     app()->terminating(static fn () => Container::getInstance()->make(Client::class)->track('after_response'));
 
                     return 'order '.$id;
@@ -92,11 +94,12 @@ final class LaravelTest extends TestCase
             })
             ->withExceptions(static function (Exceptions $exceptions): void {
                 $exceptions->dontReport(IgnoredFailure::class);
+                $exceptions->dontFlash('door_code');
             })
             ->withProviders([TasalioServiceProvider::class])
             ->create();
         $this->app->beforeBootstrapping(RegisterProviders::class, static function (Application $app) use ($transport): void {
-            $app->make(Repository::class)->set('tasalio', ['key' => 'tsl_sk_laravel', 'enabled' => true, 'options' => ['transport' => $transport, 'autoFlush' => false, 'logger' => static function (): void {}]]);
+            $app->make(Repository::class)->set('tasalio', ['key' => 'tsl_sk_laravel', 'enabled' => true, 'options' => ['transport' => $transport, 'autoFlush' => false, 'heartbeats' => true, 'logger' => static function (): void {}]]);
             $app->make(Repository::class)->set('database.default', 'sqlite');
             $app->make(Repository::class)->set('database.connections.sqlite.database', ':memory:');
             $app->make(Repository::class)->set('queue.default', 'sync');
@@ -175,11 +178,13 @@ final class LaravelTest extends TestCase
         self::assertSame([null], array_values(array_unique(\array_slice($users, 1), \SORT_REGULAR)));
 
         $memory = memory_get_usage();
-        for ($i = 0; $i < 1000; ++$i) {
+        $depth = self::$stackDepth;
+        for ($i = 0; $i < 2000; ++$i) {
             $this->get('/orders/'.$i);
             $this->transport->requests = [];
         }
         self::assertLessThan(1_000_000, memory_get_usage() - $memory);
+        self::assertSame($depth, self::$stackDepth, 'the handler was wrapped again on a later request');
     }
 
     public function testAWorkerJobTakesNoUserFromAnEarlierJob(): void
@@ -225,13 +230,15 @@ final class LaravelTest extends TestCase
     {
         $mutex = $this->app->make(CacheEventMutex::class);
         $define = static function () use ($mutex): ScheduledEvent {
-            $task = (new ScheduledEvent($mutex, 'reports:send'))->runInBackground();
-            $task->tasalioMonitor('nightly'); // @phpstan-ignore method.notFound (a macro)
+            $task = (new ScheduledEvent($mutex, "'php' 'artisan' reports:send --all", 'Europe/Amsterdam'))->runInBackground();
+            $task->tasalioMonitor(); // @phpstan-ignore method.notFound (a macro)
+            $task->dailyAt('03:30');
 
             return $task;
         };
 
         $define()->callBeforeCallbacks($this->app);
+        self::assertCount(1, $this->checkIns(), 'the start waits for the task to end before it is sent');
         // schedule:finish is a child of the process Laravel starts, and gets only its environment.
         $child = new Process([\PHP_BINARY, '-r', "echo getenv('TASALIO_SCHEDULE_RUN_ID');"]);
         $child->run();
@@ -244,15 +251,67 @@ final class LaravelTest extends TestCase
         }
         $this->app->make(Client::class)->flush();
 
-        $pings = array_values(array_filter($this->transport->requests, static fn (array $r): bool => str_starts_with($r['path'], '/v1/check-ins/nightly')));
-        self::assertSame(['/v1/check-ins/nightly/start', '/v1/check-ins/nightly'], array_column($pings, 'path'));
-        $runs = array_map(static function (array $ping): string {
-            parse_str((string) parse_url($ping['url'], \PHP_URL_QUERY), $query);
+        [$start, $finish] = $this->checkIns();
+        self::assertSame(['reports-send---all', 'start', ['schedule' => '30 3 * * *', 'timezone' => 'Europe/Amsterdam']], [$start['handle'] ?? null, $start['status'] ?? null, $start['monitor'] ?? null]);
+        self::assertSame(['reports-send---all', 'ok', null], [$finish['handle'] ?? null, $finish['status'] ?? null, $finish['monitor'] ?? null]);
+        self::assertMatchesRegularExpression('/^[0-9a-f]{32}$/', \is_string($start['runId'] ?? null) ? $start['runId'] : '');
+        self::assertSame($start['runId'] ?? null, $finish['runId'] ?? null);
+    }
 
-            return \is_string($query['rid'] ?? null) ? $query['rid'] : '';
-        }, $pings);
-        self::assertMatchesRegularExpression('/^[0-9a-f]{32}$/', $runs[0]);
-        self::assertSame($runs[0], $runs[1]);
+    public function testAScheduledTaskChecksInItsExitCodeAndTheEndOfItsOutput(): void
+    {
+        $output = tempnam(sys_get_temp_dir(), 'tasalio-task');
+        self::assertIsString($output);
+        file_put_contents($output, str_repeat("working\n", 5000)."password=hunter2hunter2\nthe last line\n");
+        $task = new ScheduledEvent($this->app->make(CacheEventMutex::class), 'reports:send');
+        $task->tasalioMonitor('nightly-reports', ['grace' => 5]); // @phpstan-ignore method.notFound (a macro)
+        $task->sendOutputTo($output);
+
+        $task->callBeforeCallbacks($this->app);
+        try {
+            $task->finish($this->app, 3);
+        } finally {
+            unlink($output);
+        }
+        $this->app->make(Client::class)->flush();
+
+        [$start, $finish] = $this->checkIns();
+        self::assertSame(['nightly-reports', 5], [$start['handle'] ?? null, Wire::get($start, 'monitor', 'grace')]);
+        self::assertSame(['fail', 3], [$finish['status'] ?? null, $finish['exitCode'] ?? null]);
+        self::assertIsInt($finish['durationMs'] ?? null);
+        $sent = \is_string($finish['output'] ?? null) ? $finish['output'] : '';
+        self::assertStringEndsWith("password=[Filtered]\nthe last line\n", $sent);
+        self::assertLessThanOrEqual(10_000, \strlen($sent));
+    }
+
+    public function testATaskThatRunsMoreOftenThanOnceAMinuteIsNotCheckedIn(): void
+    {
+        $task = new ScheduledEvent($this->app->make(CacheEventMutex::class), 'queue:prune');
+        $task->tasalioMonitor(); // @phpstan-ignore method.notFound (a macro)
+        $task->everyTenSeconds();
+
+        $task->callBeforeCallbacks($this->app);
+        $task->finish($this->app, 0);
+        $this->app->make(Client::class)->flush();
+
+        self::assertSame([], $this->checkIns());
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function checkIns(): array
+    {
+        return array_values(array_map(static fn (array $r): array => $r['body'], array_filter($this->transport->requests, static fn (array $r): bool => $r['path'] === '/v1/check-ins')));
+    }
+
+    public function testWhatTheHandlerNeverFlashesIsRedactedByItsExactName(): void
+    {
+        $client = $this->app->make(Client::class);
+        $client->track('door_opened', ['door_code' => '4821', 'door_code_length' => 4]);
+        $client->flush();
+
+        self::assertSame(['door_code' => '[Filtered]', 'door_code_length' => 4], $this->transport->records('/v1/batch', 'batch')[0]['payload'] ?? null);
     }
 
     public function testTheTestCommandSaysWhatArrivedAndFailsWhenTheClientIsOff(): void

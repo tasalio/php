@@ -58,7 +58,7 @@ final class Limits
     public const MECHANISMS = ['onerror', 'onunhandledrejection', 'uncaughtException', 'unhandledRejection', 'manual', 'uncaught', 'panic', 'framework', 'job', 'logger'];
 
     /** Why a record was not delivered, as client reports count it. The server discards any other reason. */
-    public const REPORT_REASONS = ['queue_overflow', 'sample_rate', 'event_processor', 'before_send', 'send_error', 'ratelimit', 'invalid', 'deduplicated'];
+    public const REPORT_REASONS = ['queue_overflow', 'sample_rate', 'event_processor', 'before_send', 'send_error', 'ratelimit', 'invalid', 'deduplicated', 'consent'];
 
     /** `log` and `span` are the spec's too; a server that does not know them yet ignores them. */
     public const REPORT_CATEGORIES = ['event', 'identify', 'error', 'log', 'span', 'replay'];

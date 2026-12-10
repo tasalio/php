@@ -42,14 +42,21 @@ final class TasalioBundle extends AbstractBundle
                 ->arrayNode('trace_propagation_targets')->scalarPrototype()->end()->end()
                 ->arrayNode('ignore_paths')->scalarPrototype()->end()->defaultValue(['/_wdt', '/_profiler'])->end()
                 ->scalarNode('log_level')->defaultValue('info')->info('The lowest Monolog level sent; false sends no logs')->end()
-                ->arrayNode('heartbeats')->info('Scheduler message class => heartbeat monitor token')->useAttributeAsKey('message')->scalarPrototype()->end()->end()
+                ->arrayNode('heartbeats')->info('Scheduler message class => heartbeat handle, or ~ for the class name')->useAttributeAsKey('message')->scalarPrototype()->end()->end()
                 ->variableNode('options')->defaultValue([])->info('Any other option of Tasalio\Client')->end()
             ->end();
     }
 
-    /** Logs go to Tasalio without a line of Monolog config. */
+    /** Logs go to Tasalio without a line of Monolog config, and what form login names its password is a redacted key. */
     public function prependExtension(ContainerConfigurator $container, ContainerBuilder $builder): void
     {
+        $passwords = [];
+        foreach ($builder->getExtensionConfig('security') as $security) {
+            foreach (\is_array($security) && \is_array($security['firewalls'] ?? null) ? $security['firewalls'] : [] as $firewall) {
+                $passwords[] = \is_array($firewall) && \is_array($firewall['form_login'] ?? null) ? $firewall['form_login']['password_parameter'] ?? null : null;
+            }
+        }
+        $builder->setParameter('tasalio.password_parameters', array_values(array_filter($passwords, \is_string(...))));
         if (!$builder->hasExtension('monolog')) {
             return;
         }
@@ -85,7 +92,7 @@ final class TasalioBundle extends AbstractBundle
         $services = $container->services();
         $services->set(Client::class)
             ->factory([self::class, 'client'])
-            ->args([$options, service('security.untracked_token_storage')->nullOnInvalid()])
+            ->args([$options, service('security.untracked_token_storage')->nullOnInvalid(), '%tasalio.password_parameters%'])
             ->public();
         $services->alias('tasalio', Client::class)->public();
         $services->set(TasalioSubscriber::class)
@@ -110,8 +117,9 @@ final class TasalioBundle extends AbstractBundle
 
     /**
      * @param array<string, mixed> $options
+     * @param list<string>         $passwordParameters
      */
-    public static function client(array $options, ?TokenStorageInterface $tokens = null): Client
+    public static function client(array $options, ?TokenStorageInterface $tokens = null, array $passwordParameters = []): Client
     {
         if ($tokens !== null) {
             $options['userResolver'] ??= static function () use ($tokens): string|int|null {
@@ -125,6 +133,9 @@ final class TasalioBundle extends AbstractBundle
             };
         }
 
-        return new Client($options);
+        $client = new Client($options);
+        $client->redactKeys($passwordParameters);
+
+        return $client;
     }
 }

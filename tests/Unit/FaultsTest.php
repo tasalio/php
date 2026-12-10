@@ -8,6 +8,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Tasalio\Client;
 use Tasalio\Tests\Support\IngestServer;
+use Tasalio\Tests\Support\RawServer;
 
 /**
  * Ingest down, slow, failing, refusing, hanging up or answering garbage: the app's own work answers
@@ -18,16 +19,7 @@ final class FaultsTest extends TestCase
 {
     use IngestServer;
 
-    /** @var resource|null */
-    private $raw;
-
-    protected function tearDown(): void
-    {
-        if (\is_resource($this->raw)) {
-            proc_terminate($this->raw);
-            proc_close($this->raw);
-        }
-    }
+    use RawServer;
 
     /**
      * @return iterable<string, array{string}>
@@ -65,19 +57,18 @@ final class FaultsTest extends TestCase
         self::assertLessThan(1.6, microtime(true) - $started, 'close() went past its bound');
     }
 
-    public function testAHeartbeatDoesNotWaitOnAHostThatDidNotAnswer(): void
+    public function testACheckInNeverWaitsOnTheNetworkAndItsFlushIsBounded(): void
     {
         self::stallsTheServer();
-        $client = new Client(['key' => 'tsl_sk_fault', 'host' => $this->host('slow'), 'autoFlush' => false, 'requestTimeoutMs' => 600, 'logger' => static function (): void {}]);
-
+        $client = new Client(['key' => 'tsl_sk_fault', 'host' => $this->host('slow'), 'autoFlush' => false, 'requestTimeoutMs' => 600, 'shutdownTimeoutMs' => 400, 'logger' => static function (): void {}]);
         $started = microtime(true);
         $client->checkIn('nightly', 'start');
-        self::assertLessThan(1.5, microtime(true) - $started);
+        self::assertSame(7, $client->withHeartbeat('nightly', static fn (): int => 7));
+        self::assertLessThan(0.1, microtime(true) - $started, 'a check-in waited on the network');
 
         $started = microtime(true);
-        $client->checkIn('nightly', 'ok');
-        $client->withHeartbeat('nightly', static fn () => null);
-        self::assertLessThan(0.1, microtime(true) - $started, 'pings after one with no answer still waited');
+        self::assertFalse($client->flush());
+        self::assertLessThan(0.6, microtime(true) - $started, 'flush() went past its bound');
     }
 
     /** A request as a framework adapter runs it, with something of each kind captured. */
@@ -101,11 +92,7 @@ final class FaultsTest extends TestCase
             return 'http://127.0.0.1:'.self::freePort();
         }
         if ($fault === 'close' || $fault === 'not-http') {
-            $process = proc_open([\PHP_BINARY, __DIR__.'/../Fixtures/raw-server.php', $fault === 'close' ? 'close' : 'garbage'], [1 => ['pipe', 'w']], $pipes);
-            self::assertIsResource($process);
-            $this->raw = $process;
-
-            return 'http://127.0.0.1:'.trim((string) fgets($pipes[1]));
+            return $this->rawServer($fault === 'close' ? 'close' : 'garbage');
         }
 
         return 'http://127.0.0.1:'.self::$port.'/'.$fault;

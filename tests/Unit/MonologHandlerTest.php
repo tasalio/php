@@ -19,7 +19,7 @@ final class MonologHandlerTest extends TestCase
     {
         $this->transport = new RecordingTransport();
 
-        return new Client(['key' => 'tsl_sk_test', 'transport' => $this->transport, 'autoFlush' => false, 'logger' => static function (): void {}]);
+        return new Client(['key' => 'tsl_sk_test', 'transport' => $this->transport, 'autoFlush' => false, 'logLevel' => 'debug', 'logger' => static function (): void {}]);
     }
 
     public function testARecordKeepsItsChannelLevelContextExtraAndTime(): void

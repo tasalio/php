@@ -7,20 +7,32 @@ namespace Tasalio\Tests\Spec;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Tasalio\Client;
+use Tasalio\Heartbeat;
 use Tasalio\Span;
+use Tasalio\Tests\Support\FakeClock;
 use Tasalio\Tests\Support\RecordingTransport;
+use Tasalio\Tests\Support\Wire;
+use Tasalio\Transport\Response;
+use Tasalio\Transport\Transport;
 
 /**
- * The behaviour scenarios of `spec/fixtures/scenarios.json` that apply to a server SDK (`common`
- * and `server`), and every scenario of `otlp.json` and `heartbeats.json`, run against the public API
- * with a recording transport. Only what reaches the wire is asserted. Browser scenarios do not apply.
+ * Every scenario of `scenarios.json`, `redaction.json`, `otlp.json` and `heartbeats.json` whose
+ * capability `tasalio-spec.json` declares, run against the public API with a recording transport.
+ * Only what reaches the wire is asserted.
+ *
+ * Time is the test's: `advance` moves the client's clock a second at a time and flushes after each,
+ * as a worker's loop does, because PHP has no timer and a heartbeat that is due goes when the client
+ * next runs. A `delayMs` answer is counted and not slept, and a `withinMs` step fails when it waited
+ * for one. A flush is given ten seconds, so a check-in's three attempts, a second and then two apart,
+ * fit in the one flush that ends a heartbeat scenario. A scenario with a `signal` or `crash` step ends its process, so it runs in one.
  *
  * Concurrency is Fibers: each `parallel` branch runs in its own, and `yield` suspends it, so
  * branches interleave in a fixed order the way the fixture describes.
  */
 final class ScenariosTest extends TestCase
 {
-    private const FIXTURES = ['fixtures/scenarios.json', 'fixtures/otlp.json', 'fixtures/heartbeats.json'];
+    private const FIXTURES = ['fixtures/scenarios.json', 'fixtures/redaction.json', 'fixtures/otlp.json', 'fixtures/heartbeats.json'];
+    private const SECRET = 'paid with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc';
 
     /** @var array<string, mixed> the result of a close started with `await: false`, per client */
     private array $closing = [];
@@ -31,6 +43,13 @@ final class ScenariosTest extends TestCase
     /** @var list<string> */
     private array $logged = [];
 
+    /** @var array<string, mixed> values remembered by `capture` */
+    private array $captured = [];
+
+    private FakeClock $clock;
+    private RecordingTransport $transport;
+    private ?Heartbeat $heartbeat = null;
+
     /**
      * @return array<string, array{0: array<string, mixed>}>
      */
@@ -38,10 +57,16 @@ final class ScenariosTest extends TestCase
     {
         $out = [];
         foreach (self::FIXTURES as $file) {
-            $out += SpecFile::cases($file, 'scenarios');
+            foreach (SpecFile::cases($file, 'scenarios') as $name => [$scenario]) {
+                // PHP on Windows has no POSIX signals to handle.
+                if (!\function_exists('pcntl_signal') && \in_array('signal', array_column(\is_array($scenario['steps'] ?? null) ? $scenario['steps'] : [], 'do'), true)) {
+                    continue;
+                }
+                $out[basename($file, '.json').': '.$name] = [['$file' => $file] + $scenario];
+            }
         }
 
-        return array_filter($out, static fn (array $row): bool => \in_array($row[0]['capability'] ?? null, ['common', 'server', 'otlp', 'heartbeats'], true));
+        return $out;
     }
 
     public function testTheFixtureVersionIsTheOneThisRunnerUnderstands(): void
@@ -59,27 +84,47 @@ final class ScenariosTest extends TestCase
     public function testScenario(array $scenario): void
     {
         putenv('TASALIO_KEY');
-        $transport = new RecordingTransport();
+        $this->transport = $transport = new RecordingTransport();
         foreach (self::list($scenario['respond'] ?? []) as $response) {
             self::assertIsInt($response['status']);
             $headers = \is_array($response['headers'] ?? null) ? $response['headers'] : [];
             /** @var array<string, string> $headers */
-            $transport->respond($response['status'], $response['body'] ?? null, $headers, \is_string($response['endpoint'] ?? null) ? $response['endpoint'] : null);
+            $transport->respond($response['status'], $response['body'] ?? null, $headers, \is_string($response['endpoint'] ?? null) ? $response['endpoint'] : null, \is_int($response['delayMs'] ?? null) ? $response['delayMs'] : 0);
         }
         $this->hostRequests = [];
         $this->logged = [];
+        $this->captured = [];
+        $this->heartbeat = null;
+        $this->clock = new FakeClock();
 
         $names = ['default'];
         if (\is_array($scenario['clients'] ?? null) && $scenario['clients'] !== []) {
             $names = array_values(array_map(static fn (mixed $name): string => \is_string($name) ? $name : 'default', $scenario['clients']));
         }
-        $clients = [];
-        foreach ($names as $name) {
-            $clients[$name] = new Client($this->options($scenario, $name, $transport));
+        $given = \is_array($scenario['options'] ?? null) ? $scenario['options'] : [];
+        $env = \is_array($given['$env'] ?? null) ? $given['$env'] : [];
+        $exitCode = null;
+        $steps = self::list($scenario['steps'] ?? []);
+        try {
+            foreach ($env as $variable => $value) {
+                putenv($variable.'='.(\is_string($value) ? $value : ''));
+            }
+            if (array_filter($steps, static fn (array $step): bool => \in_array($step['do'] ?? null, ['signal', 'crash'], true)) !== []) {
+                $exitCode = $this->inAProcess($given + ['key' => self::keyFor($names[0])], $steps, $transport);
+            } else {
+                /** @var \ArrayObject<string, Client> $clients */
+                $clients = new \ArrayObject();
+                foreach ($names as $name) {
+                    $clients[$name] = new Client($this->options($scenario, $name, $transport, $clients));
+                }
+                $this->closing = [];
+                $this->runSteps($clients->getArrayCopy(), $names[0], $steps);
+            }
+        } finally {
+            foreach (array_keys($env) as $variable) {
+                putenv((string) $variable);
+            }
         }
-        $this->closing = [];
-
-        $this->runSteps($clients, $names[0], self::list($scenario['steps'] ?? []));
 
         $keyToName = [];
         foreach ($names as $name) {
@@ -120,13 +165,16 @@ final class ScenariosTest extends TestCase
                     }
                 }
             }
+            if ($request['path'] === '/v1/check-ins') {
+                $items[] = ['client' => $client, 'endpoint' => '/v1/check-ins', 'kind' => 'checkIn', 'value' => $body];
+            }
             if (str_starts_with($request['path'], '/v1/check-ins/')) {
                 $parts = explode('/', substr($request['path'], \strlen('/v1/check-ins/')), 2);
                 parse_str((string) parse_url($request['url'], \PHP_URL_QUERY), $query);
-                $value = ['token' => $parts[0], 'signal' => $parts[1] ?? '', 'rid' => $query['rid'] ?? null, 'body' => $body['text'] ?? ''];
-                $items[] = ['client' => $client, 'endpoint' => '/v1/check-ins', 'kind' => 'item', 'value' => $value];
+                $value = ['token' => $parts[0], 'signal' => $parts[1] ?? '', 'rid' => $query['rid'] ?? null, 'body' => $body['text'] ?? '', 'authorization' => $request['headers']['authorization'] ?? null];
+                $items[] = ['client' => $names[0], 'endpoint' => '/v1/check-ins', 'kind' => 'ping', 'value' => $value];
             }
-            if ($list('batch') !== [] || $list('identify') !== [] || $list('errors') !== [] || \in_array($request['path'], ['/v1/logs', '/v1/traces'], true)) {
+            if ($list('batch') !== [] || $list('identify') !== [] || $list('errors') !== [] || \in_array($request['path'], ['/v1/logs', '/v1/traces', '/v1/check-ins'], true)) {
                 $carrying[] = ['client' => $client, 'endpoint' => $request['path']];
             }
             $report = $body['client_report'] ?? null;
@@ -136,25 +184,28 @@ final class ScenariosTest extends TestCase
         }
 
         $expect = \is_array($scenario['expect'] ?? null) ? $scenario['expect'] : [];
-        $captured = [];
-        $find = function (array $match) use ($items, $names, &$captured): ?array {
-            if (isset($match['checkIn'])) {
-                $match = ['endpoint' => '/v1/check-ins', 'item' => $match['checkIn']] + $match;
+        $find = function (array $match, int $from = 0) use ($items, $names): ?int {
+            foreach (['checkIn', 'ping'] as $kind) {
+                if (isset($match[$kind])) {
+                    $match = ['endpoint' => '/v1/check-ins', 'kind' => $kind, 'item' => $match[$kind]] + $match;
+                }
             }
-            foreach ($items as $item) {
-                if ($item['endpoint'] !== $match['endpoint'] || $item['client'] !== ($match['client'] ?? $names[0])) {
+            $kind = isset($match['identify']) ? 'identify' : ($match['kind'] ?? 'item');
+            foreach ($items as $index => $item) {
+                if ($index < $from || $item['endpoint'] !== $match['endpoint'] || $item['client'] !== ($match['client'] ?? $names[0]) || $item['kind'] !== $kind) {
                     continue;
                 }
                 foreach (\is_array($match['same'] ?? null) ? $match['same'] : [] as $field => $name) {
-                    if (!\is_string($name) || !\array_key_exists($name, $captured) || ($item['value'][$field] ?? null) !== $captured[$name]) {
+                    if (!\is_string($name) || !\array_key_exists($name, $this->captured) || ($item['value'][$field] ?? null) !== $this->captured[$name]) {
                         continue 2;
                     }
                 }
-                if (isset($match['identify'])) {
-                    if ($item['kind'] !== 'identify' || !self::wireMatches($match['identify'], $item['value'])) {
-                        continue;
+                foreach (\is_array($match['differs'] ?? null) ? $match['differs'] : [] as $field => $name) {
+                    if (!\is_string($name) || !isset($item['value'][$field]) || $item['value'][$field] === ($this->captured[$name] ?? null)) {
+                        continue 2;
                     }
-                } elseif ($item['kind'] !== 'item' || !self::wireMatches($match['item'] ?? [], $item['value'])) {
+                }
+                if (!$this->wireMatches($match[$kind === 'identify' ? 'identify' : 'item'] ?? [], $item['value'])) {
                     continue;
                 }
                 if (\is_array($match['maxTopLevelKeys'] ?? null)) {
@@ -171,20 +222,42 @@ final class ScenariosTest extends TestCase
                 }
 
                 foreach (\is_array($match['capture'] ?? null) ? $match['capture'] : [] as $field => $name) {
-                    $captured[\is_string($name) ? $name : ''] = $item['value'][$field] ?? null;
+                    $this->captured[\is_string($name) ? $name : ''] = $item['value'][$field] ?? null;
                 }
 
-                return $item;
+                return $index;
             }
 
             return null;
         };
 
+        // In heartbeats.json each entry matches an item sent after the one the entry before it matched.
+        $ordered = $scenario['$file'] === 'fixtures/heartbeats.json';
+        $from = 0;
         foreach (self::list($expect['sent'] ?? []) as $match) {
-            self::assertNotNull($find($match), 'sent '.json_encode($match).' in '.json_encode(array_column($items, 'value')));
+            $at = $find($match, $from);
+            self::assertNotNull($at, 'sent '.json_encode($match).' in '.json_encode(array_column($items, 'value')));
+            $from = $ordered ? $at + 1 : 0;
         }
         foreach (self::list($expect['notSent'] ?? []) as $match) {
             self::assertNull($find($match), 'not sent '.json_encode($match));
+        }
+        foreach (\is_array($expect['neverSent'] ?? null) ? $expect['neverSent'] : [] as $secret) {
+            self::assertIsString($secret);
+            $secret = str_replace('$key', self::keyFor($names[0]), $secret);
+            foreach ($transport->requests as $request) {
+                self::assertStringNotContainsString($secret, $request['raw'], "\"{$secret}\" was sent to {$request['path']}");
+            }
+        }
+        foreach (\is_array($expect['itemCount'] ?? null) ? $expect['itemCount'] : [] as $endpoint => $count) {
+            self::assertIsInt($count);
+            self::assertCount($count, array_filter($items, static fn (array $i): bool => $i['endpoint'] === $endpoint && $i['kind'] === 'item'), "items sent to {$endpoint}");
+        }
+        if (isset($expect['first'])) {
+            self::assertSame($expect['first'], $carrying[0]['endpoint'] ?? null, 'the first request that carries a record');
+        }
+        if (isset($expect['exitCode'])) {
+            self::assertSame($expect['exitCode'], $exitCode, 'the exit code');
         }
         $requests = \is_array($expect['requests'] ?? null) ? $expect['requests'] : [];
         foreach ($requests as $endpoint => $count) {
@@ -205,33 +278,57 @@ final class ScenariosTest extends TestCase
         foreach (self::list($expect['hostRequests'] ?? []) as $expected) {
             $sent = array_values(array_filter($this->hostRequests, static fn (array $r): bool => $r['url'] === $expected['url']));
             self::assertCount(1, $sent, 'host request to '.json_encode($expected['url']));
-            self::assertTrue(self::wireMatches($expected['headers'] ?? [], $sent[0]['headers']), 'headers '.json_encode($sent[0]['headers']));
+            self::assertTrue($this->wireMatches($expected['headers'] ?? [], $sent[0]['headers']), 'headers '.json_encode($sent[0]['headers']));
         }
         foreach (\is_array($expect['logged'] ?? null) ? $expect['logged'] : [] as $level) {
             self::assertContains($level === 'warn' ? 'warning' : $level, $this->logged, 'logged');
         }
         foreach (self::list($expect['report'] ?? []) as $entry) {
-            self::assertTrue(\in_array($entry, $reports, false), 'client report '.json_encode($entry).' in '.json_encode($reports));
+            self::assertNotSame([], array_filter($reports, fn (array $report): bool => $this->wireMatches($entry, $report)), 'client report '.json_encode($entry).' in '.json_encode($reports));
         }
     }
 
     /**
-     * @param array<string, mixed> $scenario
+     * @param array<string, mixed>         $scenario
+     * @param \ArrayObject<string, Client> $clients  the clients as they are made, for a hook that calls its own
      *
      * @return array<string, mixed>
      */
-    private function options(array $scenario, string $name, RecordingTransport $transport): array
+    private function options(array $scenario, string $name, RecordingTransport $transport, \ArrayObject $clients): array
     {
         $given = \is_array($scenario['options'] ?? null) ? $scenario['options'] : [];
         $hooks = $given['hooks'] ?? null;
         $key = \array_key_exists('key', $given) ? $given['key'] : self::keyFor($name);
-        unset($given['hooks'], $given['key']);
+        $chatty = ($given['$runtime'] ?? null) === 'chattyHttp';
+        $hooked = ($given['logger'] ?? null) === 'hooked';
+        unset($given['hooks'], $given['key'], $given['$env'], $given['$runtime'], $given['logger']);
+        // The application's logger, which the SDK hooks: what is written to it becomes a log record.
+        $appLog = static function (string $level, string $message) use ($clients, $name): void {
+            ($clients[$name] ?? null)?->log($level, $message);
+        };
 
-        $options = ['transport' => $transport, 'logger' => function (string $level): void {
+        $options = ['transport' => $transport, 'clock' => $this->clock->clock, 'logger' => function (string $level, string $message) use ($hooked, $appLog): void {
             $this->logged[] = $level;
-        }, 'autoFlush' => false];
-        foreach ($given as $key => $value) {
-            $options[(string) $key] = $value;
+            if ($hooked) {
+                $appLog($level, $message);
+            }
+        }, 'autoFlush' => false, 'shutdownTimeoutMs' => 10_000];
+        if ($chatty) {
+            $options['transport'] = new class($transport, $appLog) implements Transport {
+                public function __construct(private readonly Transport $inner, private readonly \Closure $log)
+                {
+                }
+
+                public function send(string $url, array $headers, string $body, int $timeoutMs): Response
+                {
+                    ($this->log)('debug', 'POST '.$url);
+
+                    return $this->inner->send($url, $headers, $body, $timeoutMs);
+                }
+            };
+        }
+        foreach ($given as $option => $value) {
+            $options[(string) $option] = $value;
         }
         if ($key !== null) {
             $options['key'] = $key;
@@ -240,8 +337,53 @@ final class ScenariosTest extends TestCase
             // A value JSON cannot encode, added at the top level where no normaliser looks again.
             $options['beforeTrack'] = static fn (array $event): array => ($event['name'] ?? null) === 'poison' ? [...$event, 'poison' => \NAN] : $event;
         }
+        if ($hooks === 'addSecret') {
+            $options['beforeTrack'] = static fn (array $event): array => ['payload' => ['note' => self::SECRET]] + $event;
+            $options['beforeSend'] = static function (array $event): array {
+                if (\is_array($event['exceptions'] ?? null) && \is_array($event['exceptions'][0] ?? null)) {
+                    $event['exceptions'][0]['value'] = self::SECRET;
+                }
+
+                return $event;
+            };
+        }
 
         return $options;
+    }
+
+    /**
+     * A scenario that ends its process, run in one. Its requests are replayed into $transport, and its
+     * exit code comes back as a shell would report it.
+     *
+     * @param array<array-key, mixed>    $options
+     * @param list<array<string, mixed>> $steps
+     */
+    private function inAProcess(array $options, array $steps, RecordingTransport $transport): int
+    {
+        $log = (string) tempnam(sys_get_temp_dir(), 'tasalio-scenario');
+        try {
+            $process = proc_open([\PHP_BINARY, __DIR__.'/../Fixtures/scenario-child.php', json_encode(['options' => $options, 'steps' => $steps], \JSON_THROW_ON_ERROR), $log], [1 => ['file', \PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w'], 2 => ['file', \PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w']], $pipes);
+            self::assertIsResource($process);
+            do {
+                usleep(10_000);
+                $status = proc_get_status($process);
+            } while ($status['running']);
+            proc_close($process);
+            foreach (file($log, \FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+                $request = json_decode($line, true, 8, \JSON_THROW_ON_ERROR);
+                $headers = [];
+                foreach (\is_array(Wire::get($request, 'headers')) ? Wire::get($request, 'headers') : [] as $name => $value) {
+                    $headers[(string) $name] = \is_string($value) ? $value : '';
+                }
+                $url = Wire::get($request, 'url');
+                $body = Wire::get($request, 'body');
+                $transport->send(\is_string($url) ? $url : '', $headers, (string) base64_decode(\is_string($body) ? $body : '', true), 0);
+            }
+
+            return $status['signaled'] ? 128 + $status['termsig'] : $status['exitcode'];
+        } finally {
+            @unlink($log);
+        }
     }
 
     /**
@@ -305,6 +447,22 @@ final class ScenariosTest extends TestCase
 
             return null;
         }
+        if ($do === 'advance') {
+            for ($left = (\is_int($args[0] ?? null) ? $args[0] : 0) / 1000; $left > 0; --$left) {
+                $this->clock->ahead += min(1.0, $left);
+                foreach ($clients as $each) {
+                    $each->flush();
+                }
+            }
+
+            return null;
+        }
+        if ($do === 'heartbeat.tick' || $do === 'heartbeat.stop') {
+            self::assertNotNull($this->heartbeat);
+            $do === 'heartbeat.tick' ? $this->heartbeat->tick() : $this->heartbeat->stop();
+
+            return null;
+        }
         if ($do === 'repeat') {
             for ($i = 0; $i < (\is_int($args[0] ?? null) ? $args[0] : 0); ++$i) {
                 $nested();
@@ -332,7 +490,7 @@ final class ScenariosTest extends TestCase
         }
         if (str_starts_with($do, 'logger.')) {
             $level = substr($do, 7);
-            $client->logger()->{$level}(...self::arguments($do, $args));
+            $client->logger()->{$level}(...$this->arguments($do, $args, $clientName));
 
             return null;
         }
@@ -346,11 +504,24 @@ final class ScenariosTest extends TestCase
 
         $result = null;
         $threw = null;
+        $started = hrtime(true);
+        $waited = $this->transport->waitedMs;
         try {
             if ($do === 'withScope') {
                 $result = $client->withScope(static fn () => $nested())?->value;
             } elseif ($do === 'startSpan' || $do === 'withHeartbeat') {
-                $result = $client->{$do}(\is_string($args[0] ?? null) ? $args[0] : '', static fn () => $nested()?->value);
+                $options = [];
+                foreach (\is_array($args[1] ?? null) ? $args[1] : [] as $name => $value) {
+                    $options[(string) $name] = $value;
+                }
+                $name = \is_string($args[0] ?? null) ? $args[0] : '';
+                $work = static fn () => $nested()?->value;
+                // The fixture's options as they are, past the documented shape.
+                $result = $do === 'startSpan' ? $client->startSpan($name, $work, $options) : (new \ReflectionMethod($client, 'withHeartbeat'))->invoke($client, $name, $work, $options);
+            } elseif ($do === 'startHeartbeat') {
+                $heartbeat = (new \ReflectionMethod($client, 'startHeartbeat'))->invoke($client, ...$args);
+                self::assertInstanceOf(Heartbeat::class, $heartbeat);
+                $this->heartbeat = $heartbeat;
             } elseif ($do === 'enterScope') {
                 // A request boundary, entered inside its own unit of work as a framework hook would be.
                 $result = $client->withScope(static function () use ($client, $nested) {
@@ -359,7 +530,7 @@ final class ScenariosTest extends TestCase
                     return $nested();
                 })?->value;
             } else {
-                $result = $client->{$do}(...self::arguments($do, $args));
+                $result = $client->{$do}(...$this->arguments($do, $args, $clientName));
                 if ($do === 'close') {
                     $this->closing[$clientName] = $result;
                 }
@@ -368,6 +539,9 @@ final class ScenariosTest extends TestCase
             $threw = $error;
         }
 
+        if (\is_int($step['withinMs'] ?? null)) {
+            self::assertLessThan($step['withinMs'], (hrtime(true) - $started) / 1e6 + $this->transport->waitedMs - $waited, "{$do} waited, on the network or otherwise");
+        }
         if (isset($step['throws'])) {
             self::assertSame($step['throws'], $threw?->getMessage(), "{$do} throws");
         } elseif ($threw !== null) {
@@ -387,20 +561,19 @@ final class ScenariosTest extends TestCase
      *
      * @return list<mixed>
      */
-    private static function arguments(string $do, array $args): array
+    private function arguments(string $do, array $args, string $client): array
     {
-        return array_map(static function (mixed $value, int $index) use ($do): mixed {
-            // Skipped optional positions are written as null; identify's arrays mean "not given".
-            if ($do === 'identify' && $index > 0 && $value === null) {
-                return [];
+        $expand = static function (mixed $value) use (&$expand, $client): mixed {
+            if (\is_array($value)) {
+                return array_map($expand, $value);
             }
-            if (\is_string($value) && preg_match('/^error\((.*)\)$/', $value, $m) === 1) {
+            if (!\is_string($value)) {
+                return $value;
+            }
+            if (preg_match('/^error\((.*)\)$/', $value, $m) === 1) {
                 return new \RuntimeException($m[1]);
             }
-            if (\is_array($value)) {
-                return array_map(static fn (mixed $v): mixed => \is_string($v) && preg_match('/^error\((.*)\)$/', $v, $m) === 1 ? new \RuntimeException($m[1]) : $v, $value);
-            }
-            if (\is_string($value) && preg_match('/^props\((\d+)\)$/', $value, $m) === 1) {
+            if (preg_match('/^props\((\d+)\)$/', $value, $m) === 1) {
                 $props = [];
                 for ($i = 0; $i < (int) $m[1]; ++$i) {
                     $props["p{$i}"] = 'v';
@@ -408,13 +581,19 @@ final class ScenariosTest extends TestCase
 
                 return $props;
             }
+            $value = preg_replace_callback('/repeat\(([^,]*),(\d+)\)/', static fn (array $m): string => str_repeat($m[1], (int) $m[2]), $value) ?? $value;
 
-            return $value;
+            return str_replace('$key', self::keyFor($client), $value);
+        };
+
+        return array_map(static function (mixed $value, int $index) use ($do, $expand): mixed {
+            // Skipped optional positions are written as null; identify's arrays mean "not given".
+            return $do === 'identify' && $index > 0 && $value === null ? [] : $expand($value);
         }, $args, array_keys($args));
     }
 
     /** Partial deep match. null means absent or empty; lists match element-wise from the start. */
-    private static function wireMatches(mixed $expected, mixed $actual): bool
+    private function wireMatches(mixed $expected, mixed $actual): bool
     {
         if ($expected === null) {
             return $actual === null || $actual === '' || $actual === [];
@@ -425,12 +604,18 @@ final class ScenariosTest extends TestCase
         if (\is_array($expected) && array_keys($expected) === ['contains']) {
             return \is_string($actual) && \is_string($expected['contains']) && str_contains($actual, $expected['contains']);
         }
+        if (\is_array($expected) && array_keys($expected) === ['pattern']) {
+            return \is_string($actual) && \is_string($expected['pattern']) && preg_match('~'.str_replace('~', '\~', $expected['pattern']).'~u', $actual) === 1;
+        }
+        if (\is_array($expected) && array_keys($expected) === ['equals']) {
+            return \is_string($expected['equals']) && \array_key_exists($expected['equals'], $this->captured) && $actual === $this->captured[$expected['equals']];
+        }
         if (\is_array($expected) && array_is_list($expected) && $expected !== []) {
             if (!\is_array($actual)) {
                 return false;
             }
             foreach ($expected as $index => $value) {
-                if (!self::wireMatches($value, $actual[$index] ?? null)) {
+                if (!$this->wireMatches($value, $actual[$index] ?? null)) {
                     return false;
                 }
             }
@@ -442,7 +627,8 @@ final class ScenariosTest extends TestCase
                 return array_filter($expected, static fn (mixed $v): bool => $v !== null) === [];
             }
             foreach ($expected as $key => $value) {
-                if (!self::wireMatches($value, $actual[$key] ?? null)) {
+                // Header names compare without case, and the SDK sends them lowercased.
+                if (!$this->wireMatches($value, $actual[$key] ?? $actual[strtolower((string) $key)] ?? null)) {
                     return false;
                 }
             }

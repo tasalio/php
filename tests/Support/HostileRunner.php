@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Tasalio\Tests\Support;
 
 use Tasalio\Client;
+use Tasalio\Internal\Sql;
+use Tasalio\Span;
+use Tasalio\Tests\Spec\SpecFile;
 use Tasalio\Transport\Response;
 use Tasalio\Transport\Transport;
 
@@ -20,8 +23,6 @@ use Tasalio\Transport\Transport;
  */
 final class HostileRunner
 {
-    public const CAPABILITIES = ['common', 'server'];
-
     private const KINDS = ['cycle', 'throwing_accessor', 'self_replicating', 'no_json_form', 'deep', 'huge', 'bad_text', 'null', 'integer', 'object', 'list_of_null'];
 
     private const WRITE_KEY = 'tsl_sk_hostile';
@@ -71,25 +72,6 @@ final class HostileRunner
     }
 
     /**
-     * Why this SDK does not run a case, or null when it does.
-     *
-     * @param array<string, mixed> $case
-     */
-    public static function skipReason(array $case): ?string
-    {
-        $capability = \is_string($case['capability'] ?? null) ? $case['capability'] : '';
-        if (!\in_array($capability, self::CAPABILITIES, true)) {
-            return "capability {$capability}: this SDK runs ".implode(' and ', self::CAPABILITIES);
-        }
-        $options = $case['options'] ?? null;
-        if (\is_array($options) && ($options['$runtime'] ?? null) === 'frozenGlobals') {
-            return 'frozenGlobals: the SDK patches no globals in PHP';
-        }
-
-        return null;
-    }
-
-    /**
      * Whether a case needs a process of its own: one whose regression is a fatal error no test can
      * catch, or one that installs the process-wide handlers.
      *
@@ -127,12 +109,17 @@ final class HostileRunner
         try {
             $given = $case['options'] ?? [];
             $runtime = \is_array($given) ? ($given['$runtime'] ?? null) : null;
-            $transport = $runtime === 'unreachableHost' ? new StallingTransport() : new RecordingTransport();
+            // A host that hangs and a name that never resolves look the same from here: no answer until the deadline.
+            $transport = \in_array($runtime, ['unreachableHost', 'unresolvableHost'], true) ? new StallingTransport() : new RecordingTransport();
             $logged = [];
-            $options = $this->options($given, $transport, $logged);
+            /** @var \ArrayObject<string, Client> $made */
+            $made = new \ArrayObject();
+            $options = $this->options($given, $transport, $logged, $made);
+            SideEffect::$calls = 0;
 
             $client = $this->guard('new Client()', static fn (): Client => self::construct($options));
             if ($client instanceof Client) {
+                $made['client'] = $client;
                 $this->steps($client, $client, self::list($case['steps'] ?? []));
                 $host = \is_array($case['host'] ?? null) ? $case['host'] : [];
                 if (\in_array('errorHandler(levels)', $host, true)) {
@@ -156,9 +143,10 @@ final class HostileRunner
      * The test's defaults with the case's options over them. Options that are not an array are
      * handed to the constructor as they are.
      *
-     * @param array<string, int> $logged lines per level, counted by the logger this returns
+     * @param array<string, int>           $logged lines per level, counted by the logger this returns
+     * @param \ArrayObject<string, Client> $made   the client once it exists, for a hook that calls it
      */
-    private function options(mixed $given, Transport $transport, array &$logged): mixed
+    private function options(mixed $given, Transport $transport, array &$logged, \ArrayObject $made): mixed
     {
         if (!\is_array($given)) {
             return self::materialise($given);
@@ -176,7 +164,7 @@ final class HostileRunner
                 $logged[$level] = ($logged[$level] ?? 0) + 1;
             },
         ];
-        if (($given['$runtime'] ?? null) === 'unreachableHost') {
+        if (\in_array($given['$runtime'] ?? null, ['unreachableHost', 'unresolvableHost'], true)) {
             // Every capture tries to send, against the shortest timeouts the client accepts.
             $options = [...$options, 'flushAt' => 1, 'requestTimeoutMs' => 500, 'shutdownTimeoutMs' => 100];
         }
@@ -186,6 +174,16 @@ final class HostileRunner
             }
             if ($key === 'hooks' && $value === 'allThrow') {
                 $options = [...$options, 'beforeTrack' => $throws, 'beforeSend' => $throws, 'beforeBreadcrumb' => $throws];
+            } elseif ($key === 'hooks' && $value === 'reentrant') {
+                $reenter = static function (mixed $record) use ($made): mixed {
+                    $client = $made['client'] ?? null;
+                    $client?->track('from_a_hook');
+                    $client?->captureMessage('from a hook');
+                    $client?->flush();
+
+                    return $record;
+                };
+                $options = [...$options, 'beforeTrack' => $reenter, 'beforeSend' => $reenter];
             } elseif (\in_array($key, ['logger', 'onError'], true) && $value === 'throws') {
                 $options[$key] = $throws;
             } elseif ($key === 'transport' && $value === 'throws') {
@@ -222,7 +220,7 @@ final class HostileRunner
     {
         $do = \is_string($step['do'] ?? null) ? $step['do'] : '';
         $capability = $step['capability'] ?? null;
-        if (\is_string($capability) && !\in_array($capability, self::CAPABILITIES, true)) {
+        if (\is_string($capability) && !\in_array($capability, SpecFile::capabilities(), true)) {
             return;
         }
         $nested = self::list($step['steps'] ?? []);
@@ -235,6 +233,13 @@ final class HostileRunner
             }
 
             return;
+        }
+        if (str_starts_with($do, 'logger.')) {
+            $target = $client->logger();
+            $do = substr($do, 7);
+        }
+        if ($do === 'query') {
+            $target = new DatabaseIntegration($client);
         }
         // A method this SDK does not have: framework adapters (`request`), a promise to wait for.
         if (!method_exists($target, $do)) {
@@ -372,8 +377,24 @@ final class HostileRunner
                     $found = $found || self::wireMatches($match[$key] ?? [], $record);
                 }
             }
+            if (($match['endpoint'] ?? null) === '/v1/logs' && $transport instanceof RecordingTransport) {
+                foreach ($transport->logs() as $record) {
+                    $found = $found || self::wireMatches($match['item'] ?? [], ['body' => Wire::get($record, 'body', 'stringValue')] + $record);
+                }
+            }
             if (!$found) {
                 $this->failures[] = 'never sent: '.json_encode($match);
+            }
+        }
+        if (isset($expect['sideEffects']) && SideEffect::$calls !== $expect['sideEffects']) {
+            $this->failures[] = 'the application\'s code ran '.SideEffect::$calls.' time(s) while its value was read; the case expects '.var_export($expect['sideEffects'], true);
+        }
+        if (($expect['strictJson'] ?? false) === true) {
+            foreach ($requests as $request) {
+                // json_decode() takes no NaN or Infinity, and refuses a lone surrogate.
+                if (json_decode($request['raw'], true, 512) === null) {
+                    $this->failures[] = "the body sent to {$request['path']} is not strict JSON: ".json_last_error_msg();
+                }
             }
         }
         if (\is_array($expect['logged'] ?? null)) {
@@ -441,7 +462,7 @@ final class HostileRunner
             return new \RuntimeException($m[1]);
         }
         if (preg_match('/^hostile\((\w+)\)$/', $value, $m) !== 1) {
-            return $value;
+            return preg_replace_callback('/repeat\(([^,]*),(\d+)\)/', static fn (array $m): string => str_repeat($m[1], (int) $m[2]), $value) ?? $value;
         }
 
         return self::hostile($m[1]);
@@ -490,6 +511,16 @@ final class HostileRunner
                 return new \stdClass();
             case 'list_of_null':
                 return [null];
+            case 'side_effect':
+                return new SideEffect();
+            case 'huge_stack':
+                // PHP builds the stack itself, so the nearest thing: a frame and a message that are each one 10 MB line.
+                $error = new \RuntimeException(str_repeat('m', 10 * 1024 * 1024));
+                (new \ReflectionProperty(\Exception::class, 'trace'))->setValue($error, [['file' => str_repeat('f', 10 * 1024 * 1024), 'line' => 1, 'function' => 'huge']]);
+
+                return $error;
+            case 'huge_sql':
+                return 'SELECT * FROM orders WHERE note IN (\''.str_repeat('x', 1024 * 1024).'\')';
             default:
                 throw new \LogicException("hostile.json names a kind this runner cannot make: {$kind}");
         }
@@ -500,6 +531,12 @@ final class HostileRunner
     {
         if ($expected === null) {
             return $actual === null || $actual === '' || $actual === [];
+        }
+        if (\is_array($expected) && array_keys($expected) === ['pattern']) {
+            return \is_string($actual) && \is_string($expected['pattern']) && preg_match('~'.str_replace('~', '\~', $expected['pattern']).'~u', $actual) === 1;
+        }
+        if (\is_array($expected) && array_keys($expected) === ['contains']) {
+            return \is_string($actual) && \is_string($expected['contains']) && str_contains($actual, $expected['contains']);
         }
         if (\is_array($expected)) {
             if (!\is_array($actual)) {
@@ -557,5 +594,58 @@ final class SelfReplicating implements \JsonSerializable
     public function jsonSerialize(): mixed
     {
         return new self();
+    }
+}
+
+/** What the database integrations do around each statement, inside a request. */
+final class DatabaseIntegration
+{
+    public function __construct(private readonly Client $client)
+    {
+    }
+
+    public function query(mixed $sql): void
+    {
+        $sql = \is_string($sql) ? $sql : '';
+        $this->client->startRequest(['method' => 'GET', 'path' => '/']);
+        $this->client->openSpan(Sql::operation($sql), ['kind' => Span::CLIENT, 'attributes' => Sql::attributes('mysql', $sql)])->end();
+        $this->client->endRequest(200);
+    }
+}
+
+/** Every way PHP reads an object runs the application's code here, and each one is counted. */
+final class SideEffect implements \JsonSerializable, \Stringable
+{
+    public static int $calls = 0;
+
+    public function __get(string $name): mixed
+    {
+        ++self::$calls;
+
+        return 'read';
+    }
+
+    public function __toString(): string
+    {
+        ++self::$calls;
+
+        return 'as a string';
+    }
+
+    public function jsonSerialize(): mixed
+    {
+        ++self::$calls;
+
+        return ['as' => 'json'];
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    public function __debugInfo(): array
+    {
+        ++self::$calls;
+
+        return ['as' => 'debug'];
     }
 }

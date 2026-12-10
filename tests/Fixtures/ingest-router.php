@@ -26,6 +26,9 @@ if (is_string($log) && $log !== '') {
     ])."\n", \FILE_APPEND | \LOCK_EX);
 }
 
+// Ingest answers JSON, always. `php -S` would say text/html, which no SDK takes for ingest's answer.
+header('Content-Type: application/json');
+
 $mode = explode('/', trim($uri, '/'))[0];
 if (str_starts_with($mode, 'logs-')) {
     // Only the log endpoint misbehaves; events and errors next to it are accepted as usual.

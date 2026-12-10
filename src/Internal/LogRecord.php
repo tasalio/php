@@ -10,23 +10,31 @@ use Tasalio\Version;
  * One log line as an OpenTelemetry LogRecord, in the OTLP/JSON encoding: 64-bit integers are
  * decimal strings, ids are lowercase hex, and every attribute is a typed value.
  *
- * Context goes through the {@see Normalizer} first, so a cycle, a throwing serialiser or a huge
- * value costs that value and never the line. Placeholders are filled from what came out of it: a
- * value masked as an attribute is masked in the message too.
+ * Context goes through the {@see Normalizer} first, so a cycle or a huge value costs that value and
+ * never the line. A record is built unredacted for `beforeSendLog` to see, and {@see finish()}
+ * redacts and cuts whatever the hook returned; spans go through the same finish.
+ *
+ * The limits are `spec/contracts/limits.json` `otlp`.
  *
  * @internal
  */
 final class LogRecord
 {
     public const MAX_BODY_BYTES = 32_768;
-    public const MAX_STACK_BYTES = 16_384;
+    public const MAX_LONG_VALUE_BYTES = 16_384;
     public const MAX_VALUE_BYTES = 2048;
     public const MAX_ATTRIBUTES = 128;
     public const MAX_KEY_BYTES = 255;
+    public const MAX_NAME_BYTES = 512;
+    public const MAX_DEPTH = 16;
+    public const LONG_VALUE_KEYS = ['exception.stacktrace', 'db.query.text', 'db.statement'];
 
     /** OTel's numbers for the spec's levels, and PSR-3's in between. */
     public const SEVERITY = ['trace' => 1, 'debug' => 5, 'info' => 9, 'notice' => 10, 'warn' => 13, 'warning' => 13, 'error' => 17, 'critical' => 18, 'alert' => 19, 'fatal' => 21, 'emergency' => 21];
 
+    /** A record's own ids, though "session" is a sensitive word. */
+    private const IDENTITY = ['user.id', 'device.id', 'session.id'];
+    private const MAX_STATUS_BYTES = 1024;
     private const MAX_NODES = 1000;
     private const MAX_PLACEHOLDERS = 128;
     private const MAX_CAUSES = 5;
@@ -34,28 +42,99 @@ final class LogRecord
 
     private readonly Normalizer $normalizer;
 
-    /**
-     * @param list<string> $redactedKeys
-     * @param list<string> $propertyDenylist
-     */
-    public function __construct(int $maxDepth, array $redactedKeys = [], array $propertyDenylist = [])
+    public function __construct(private readonly Redactor $redactor, int $maxDepth)
     {
-        // A record's own user.id, device.id and session.id are ids, though "session" is a sensitive word.
-        $this->normalizer = new Normalizer(self::MAX_VALUE_BYTES, $maxDepth, self::MAX_ATTRIBUTES, $redactedKeys, $propertyDenylist, self::MAX_NODES, ['user.id', 'device.id', 'session.id']);
+        $this->normalizer = new Normalizer($redactor, self::MAX_LONG_VALUE_BYTES, $maxDepth, self::MAX_ATTRIBUTES, self::MAX_NODES);
     }
 
     /**
-     * Span attributes, redacted as log attributes are.
+     * A span's attributes as a bounded copy, not yet redacted.
      *
-     * @template T
+     * @param array<array-key, mixed> $attributes
      *
-     * @param array<string, T> $attributes
-     *
-     * @return array<string, T|string>
+     * @return array<string, mixed>
      */
-    public function redact(array $attributes): array
+    public function values(array $attributes): array
     {
-        return $this->normalizer->redact($attributes);
+        return $this->normalizer->normalize($attributes, null, true);
+    }
+
+    /**
+     * A map logged as the message: its JSON, redacted, for the body.
+     *
+     * @param array<array-key, mixed> $map
+     */
+    public function json(array $map): string
+    {
+        return json_encode((object) $this->normalizer->normalize($map), self::JSON);
+    }
+
+    /**
+     * What `beforeSendLog` or `beforeSendSpan` returned, redacted by key and by value and cut to the
+     * limits: the body, a span's name and status, and every attribute at any depth.
+     *
+     * @param array<array-key, mixed> $record
+     *
+     * @return array<array-key, mixed>
+     */
+    public function finish(array $record): array
+    {
+        if (\is_array($record['body'] ?? null) && \is_string($record['body']['stringValue'] ?? null)) {
+            $record['body']['stringValue'] = $this->redactor->text($record['body']['stringValue'], self::MAX_BODY_BYTES);
+        }
+        if (\is_string($record['name'] ?? null)) {
+            $record['name'] = $this->redactor->text($record['name'], self::MAX_NAME_BYTES);
+        }
+        if (\is_array($record['status'] ?? null) && \is_string($record['status']['message'] ?? null)) {
+            $record['status']['message'] = $this->redactor->text($record['status']['message'], self::MAX_STATUS_BYTES);
+        }
+        if (\is_array($record['attributes'] ?? null)) {
+            $record['attributes'] = $this->pairs($record['attributes'], 1, self::IDENTITY);
+        }
+
+        return $record;
+    }
+
+    /**
+     * @param array<array-key, mixed> $pairs
+     * @param list<string>            $kept  keys never redacted by name
+     *
+     * @return array<array-key, mixed>
+     */
+    private function pairs(array $pairs, int $depth, array $kept = []): array
+    {
+        foreach ($pairs as $i => $pair) {
+            if (!\is_array($pair) || !\is_string($pair['key'] ?? null) || !\is_array($pair['value'] ?? null)) {
+                continue;
+            }
+            $key = $pair['key'];
+            $pair['value'] = !\in_array($key, $kept, true) && $this->redactor->isSensitiveKey($key)
+                ? ['stringValue' => Redactor::MASK]
+                : $this->finishValue($pair['value'], \in_array($key, self::LONG_VALUE_KEYS, true) ? self::MAX_LONG_VALUE_BYTES : self::MAX_VALUE_BYTES, $depth);
+            $pairs[$i] = $pair;
+        }
+
+        return $pairs;
+    }
+
+    /**
+     * @param array<array-key, mixed> $value
+     *
+     * @return array<array-key, mixed>
+     */
+    private function finishValue(array $value, int $maxBytes, int $depth): array
+    {
+        if (\is_string($value['stringValue'] ?? null)) {
+            $value['stringValue'] = $this->redactor->text($value['stringValue'], $maxBytes);
+        } elseif ($depth >= self::MAX_DEPTH) {
+            return ['stringValue' => '[Object]'];
+        } elseif (\is_array($value['arrayValue'] ?? null) && \is_array($value['arrayValue']['values'] ?? null)) {
+            $value['arrayValue']['values'] = array_map(fn (mixed $item): mixed => \is_array($item) ? $this->finishValue($item, self::MAX_VALUE_BYTES, $depth + 1) : $item, $value['arrayValue']['values']);
+        } elseif (\is_array($value['kvlistValue'] ?? null) && \is_array($value['kvlistValue']['values'] ?? null)) {
+            $value['kvlistValue']['values'] = $this->pairs($value['kvlistValue']['values'], $depth + 1);
+        }
+
+        return $value;
     }
 
     /**
@@ -78,10 +157,10 @@ final class LogRecord
         $dropped = 0;
         $values = $this->normalizer->normalize($context, static function (string $key, string $reason) use (&$dropped): void {
             $dropped += $reason === 'too_many_properties' ? 1 : 0;
-        });
+        }, true);
         $list = [];
         foreach ($attributes + $values as $key => $value) {
-            $key = self::text((string) $key, self::MAX_KEY_BYTES);
+            $key = Bytes::utf8(Bytes::truncate((string) $key, self::MAX_KEY_BYTES));
             if ($key === '' || $value === null) {
                 continue;
             }
@@ -89,7 +168,7 @@ final class LogRecord
                 ++$dropped;
                 continue;
             }
-            $list[] = ['key' => $key, 'value' => self::attribute($key, $value)];
+            $list[] = ['key' => $key, 'value' => self::attribute($value)];
         }
 
         $observed = self::now();
@@ -98,7 +177,7 @@ final class LogRecord
             'observedTimeUnixNano' => $observed,
             'severityNumber' => self::SEVERITY[$level],
             'severityText' => $level,
-            'body' => ['stringValue' => self::text(Scrub::capped(self::interpolate($message, $attributes, $values), self::MAX_BODY_BYTES), self::MAX_BODY_BYTES)],
+            'body' => ['stringValue' => Bytes::truncate($this->interpolate($message, $attributes, $values), self::MAX_BODY_BYTES + Redactor::SLACK_BYTES)],
             'attributes' => $list,
         ];
         if ($dropped > 0) {
@@ -124,13 +203,14 @@ final class LogRecord
             'service.version' => $o->release,
             'deployment.environment.name' => $o->environment,
             'host.name' => $o->serverName,
+            'process.pid' => (int) getmypid(),
             'process.runtime.version' => \PHP_VERSION,
             'telemetry.sdk.name' => Version::LIB,
             'telemetry.sdk.language' => 'php',
             'telemetry.sdk.version' => Version::VERSION,
         ] as $key => $value) {
             if ($value !== '') {
-                $attributes[] = ['key' => $key, 'value' => ['stringValue' => self::text($value, self::MAX_VALUE_BYTES)]];
+                $attributes[] = ['key' => $key, 'value' => self::value($value)];
             }
         }
 
@@ -141,13 +221,16 @@ final class LogRecord
      * @param array<string, string>   $attributes
      * @param array<array-key, mixed> $values
      */
-    private static function interpolate(string $message, array $attributes, array $values): string
+    private function interpolate(string $message, array $attributes, array $values): string
     {
         $message = Bytes::truncate($message, self::MAX_BODY_BYTES * 2);
         if (!str_contains($message, '{')) {
             return $message;
         }
-        $filled = preg_replace_callback('/\{([A-Za-z0-9_.]{1,64})\}/', static function (array $match) use ($attributes, $values): string {
+        $filled = preg_replace_callback('/\{([A-Za-z0-9_.]{1,64})\}/', function (array $match) use ($attributes, $values): string {
+            if (\array_key_exists($match[1], $values) && $this->redactor->isSensitiveKey($match[1])) {
+                return Redactor::MASK;
+            }
             $value = $match[1] === 'exception' ? ($attributes['exception.message'] ?? $values['exception'] ?? $match[0]) : ($values[$match[1]] ?? $match[0]);
 
             return match (true) {
@@ -167,7 +250,7 @@ final class LogRecord
     {
         return [
             'exception.type' => self::type($error),
-            'exception.message' => Scrub::capped($error->getMessage(), self::MAX_VALUE_BYTES),
+            'exception.message' => Bytes::truncate($error->getMessage(), self::MAX_VALUE_BYTES + Redactor::SLACK_BYTES),
             'exception.stacktrace' => self::stacktrace($error),
         ];
     }
@@ -179,7 +262,7 @@ final class LogRecord
         for ($i = 0, $current = $error; $current !== null && $i < self::MAX_CAUSES; $current = $current->getPrevious(), ++$i) {
             $text .= ($i > 0 ? "\nCaused by: " : '').self::type($current).': '.Bytes::truncate($current->getMessage(), self::MAX_VALUE_BYTES).' in '.$current->getFile().':'.$current->getLine();
             foreach ($current->getTrace() as $n => $call) {
-                if (\strlen($text) > self::MAX_STACK_BYTES) {
+                if (\strlen($text) > self::MAX_LONG_VALUE_BYTES) {
                     break 2;
                 }
                 $at = isset($call['file']) ? $call['file'].'('.($call['line'] ?? 0).')' : '[internal function]';
@@ -187,7 +270,7 @@ final class LogRecord
             }
         }
 
-        return Scrub::capped($text, self::MAX_STACK_BYTES);
+        return Bytes::truncate($text, self::MAX_LONG_VALUE_BYTES + Redactor::SLACK_BYTES);
     }
 
     /** An anonymous class's name carries a NUL byte and the path it was declared at. */
@@ -197,28 +280,30 @@ final class LogRecord
     }
 
     /**
+     * A typed value, unredacted and cut with room to spare: finish() cuts it to its limit.
+     *
      * @return array<string, mixed>|\stdClass
      */
-    public static function attribute(string $key, mixed $value): array|\stdClass
+    public static function attribute(mixed $value): array|\stdClass
     {
         if (\is_array($value)) {
             $json = json_encode($value, self::JSON);
             if (\strlen($json) > self::MAX_VALUE_BYTES) {
-                return ['stringValue' => Bytes::truncate($json, self::MAX_VALUE_BYTES)];
+                return ['stringValue' => Bytes::truncate($json, self::MAX_VALUE_BYTES + Redactor::SLACK_BYTES)];
             }
         }
 
-        return self::value($value, $key === 'exception.stacktrace' ? self::MAX_STACK_BYTES : self::MAX_VALUE_BYTES);
+        return self::value($value);
     }
 
     /**
      * @return array<string, mixed>|\stdClass
      */
-    private static function value(mixed $value, int $maxBytes = self::MAX_VALUE_BYTES): array|\stdClass
+    private static function value(mixed $value): array|\stdClass
     {
         if (\is_array($value)) {
             if (array_is_list($value)) {
-                return ['arrayValue' => ['values' => array_map(static fn (mixed $v): array|\stdClass => self::value($v), $value)]];
+                return ['arrayValue' => ['values' => array_map(self::value(...), $value)]];
             }
             $pairs = [];
             foreach ($value as $key => $item) {
@@ -229,24 +314,12 @@ final class LogRecord
         }
 
         return match (true) {
-            \is_string($value) => ['stringValue' => self::text($value, $maxBytes)],
+            \is_string($value) => ['stringValue' => Bytes::truncate($value, self::MAX_LONG_VALUE_BYTES + Redactor::SLACK_BYTES)],
             \is_int($value) => ['intValue' => (string) $value],
             \is_bool($value) => ['boolValue' => $value],
             \is_float($value) => ['doubleValue' => $value],
             default => new \stdClass(),
         };
-    }
-
-    /** Valid UTF-8 of at most $maxBytes. An invalid byte grows when it is replaced, so that comes before the cut. */
-    private static function text(string $value, int $maxBytes): string
-    {
-        $value = Bytes::truncate($value, $maxBytes);
-        if (preg_match('//u', $value) !== 1) {
-            $clean = json_decode(json_encode($value, self::JSON), false, 2, \JSON_THROW_ON_ERROR);
-            $value = Bytes::truncate(\is_string($clean) ? $clean : '', $maxBytes);
-        }
-
-        return $value;
     }
 
     private static function now(): string

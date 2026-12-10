@@ -18,6 +18,10 @@ use Tasalio\Version;
  * flush when its deadline allows (spec 15.3), and a host that did not answer for errors or events is
  * not asked again for them.
  *
+ * Each queue has its own count; the bytes of all four share `maxQueueBytes`, and what goes first
+ * when that is reached is the oldest span, then the oldest log, then the oldest event, and an error
+ * only when nothing else is left (spec 16.1).
+ *
  * Synchronous, and it never sleeps: a hold or a backoff is a time before which nothing in those
  * categories is sent, and a flush during it answers false at once. A deadline bounds a whole flush,
  * which is how `close()` and the shutdown flush keep their promise about time.
@@ -41,8 +45,6 @@ final class Dispatcher
     public const TRACES = '/v1/traces';
     private const MAX_OTLP_RECORDS = 512;
     private const MAX_OTLP_REQUEST_BYTES = 1_000_000;
-    private const MAX_PENDING_OTLP = 2000;
-    private const MAX_PENDING_OTLP_BYTES = 8 * 1024 * 1024;
     /** The longest a wait the server asked for holds logs and spans. */
     private const MAX_OTLP_HOLD_SECONDS = 60;
     /** Retries of one OTLP request inside one flush, each after a short wait. */
@@ -59,40 +61,66 @@ final class Dispatcher
     public readonly Reports $reports;
     public readonly Backoff $backoff;
 
+    private readonly Transport $transport;
+    private readonly Clock $clock;
+    private readonly string $host;
+    private readonly string $key;
+    private readonly int $maxQueueBytes;
+    private readonly int $maxBatchSize;
+    private readonly int $requestTimeoutMs;
     private bool $gzip;
     private bool $stopped = false;
     private bool $billingWarned = false;
     private bool $otlpStopped = false;
     private bool $sending = false;
+    /** Records in one request: halved after a request that got no answer, restored by an accepted one. */
+    private int $batchSize;
+    /** @var array{requests: int, bytes_raw: int, bytes_sent: int, queue_high_water: int} what sending cost since the last report */
+    private array $overhead = ['requests' => 0, 'bytes_raw' => 0, 'bytes_sent' => 0, 'queue_high_water' => 0];
 
     /**
-     * @param (callable(): float)|null      $now       milliseconds
-     * @param (callable(): float)|null      $random
      * @param (\Closure(string): void)|null $onBilling a monthly cap was reached
+     * @param SharedHold|null               $shared    where a hold is kept for the requests that follow this one
      */
     public function __construct(
-        private readonly Transport $transport,
+        Options $o,
         private readonly Logger $logger,
-        private readonly string $host,
-        private readonly string $key,
-        int $maxQueueSize,
         int $maxPendingErrors,
-        int $maxQueueBytes,
-        int $maxPendingErrorBytes,
-        bool $gzip,
-        private readonly int $requestTimeoutMs,
-        ?callable $now = null,
-        ?callable $random = null,
         private readonly ?\Closure $onBilling = null,
         private readonly string $resource = '{}',
+        private readonly ?SharedHold $shared = null,
+        ?callable $random = null,
     ) {
+        $this->transport = $o->transport;
+        $this->clock = $clock = $o->clock;
+        $this->host = $o->host;
+        $this->key = $o->key;
+        $this->maxQueueBytes = $o->maxQueueBytes;
+        $this->maxBatchSize = $this->batchSize = $o->maxBatchSize;
+        $this->requestTimeoutMs = $o->requestTimeoutMs;
+        $this->gzip = $o->gzip;
         $this->reports = new Reports();
-        $this->events = new Queue($maxQueueSize, $this->reports, $maxQueueBytes);
-        $this->errors = new Queue($maxPendingErrors, $this->reports, $maxPendingErrorBytes);
-        $this->logs = new Queue(self::MAX_PENDING_OTLP, $this->reports, self::MAX_PENDING_OTLP_BYTES);
-        $this->spans = new Queue(self::MAX_PENDING_OTLP, $this->reports, self::MAX_PENDING_OTLP_BYTES);
-        $this->backoff = new Backoff($now, $random);
-        $this->gzip = $gzip;
+        $this->events = new Queue($o->maxQueueSize, $this->reports);
+        $this->errors = new Queue($maxPendingErrors, $this->reports);
+        $this->logs = new Queue($o->maxQueueSize, $this->reports);
+        $this->spans = new Queue($o->maxQueueSize, $this->reports);
+        $this->backoff = new Backoff(static fn (): float => $clock->now() * 1000, $random);
+    }
+
+    /** Queue one record, then make room for it within `maxQueueBytes`. False when it cannot be encoded. */
+    public function push(Queue $queue, string $category, mixed $item, string $channel = ''): bool
+    {
+        if (!$queue->push($category, $item, $channel)) {
+            return false;
+        }
+        while ($this->events->waitingBytes() + $this->errors->waitingBytes() + $this->logs->waitingBytes() + $this->spans->waitingBytes() > $this->maxQueueBytes) {
+            if (!($this->spans->evictOldest() || $this->logs->evictOldest() || $this->events->evictOldest() || $this->errors->evictOldest())) {
+                break;
+            }
+        }
+        $this->overhead['queue_high_water'] = max($this->overhead['queue_high_water'], $this->pending());
+
+        return true;
     }
 
     public function isStopped(): bool
@@ -108,11 +136,6 @@ final class Dispatcher
     public function otlpStopped(): bool
     {
         return $this->otlpStopped;
-    }
-
-    public function logsFull(): bool
-    {
-        return $this->logs->count() >= self::MAX_PENDING_OTLP || $this->logs->bytes() >= self::MAX_PENDING_OTLP_BYTES;
     }
 
     /** A whole request's worth of logs or spans is waiting, and nothing says to wait longer. */
@@ -142,7 +165,7 @@ final class Dispatcher
     }
 
     /**
-     * @param float|null $deadline unix seconds after which no further request is started
+     * @param float|null $deadline the clock's seconds after which no further request is started
      */
     public function flush(?float $deadline = null): bool
     {
@@ -164,6 +187,9 @@ final class Dispatcher
         if ($this->stopped) {
             return false;
         }
+        foreach ($this->shared?->read() ?? [] as $category => [$seconds, $strikes]) {
+            $this->backoff->resume($category, $seconds, $strikes);
+        }
         $owedErrors = $this->errors->peek();
         $owedEvents = $this->events->peek();
         $owedLogs = $this->logs->peek();
@@ -171,7 +197,7 @@ final class Dispatcher
 
         // Errors first: they are rarer, smaller, and the thing someone is paged about.
         $errors = $this->drainQueue($this->errors, $owedErrors, '/v1/errors', self::ERROR_CATEGORIES, Limits::MAX_ERROR_ITEMS, $deadline);
-        $events = $this->drainQueue($this->events, $owedEvents, '/v1/batch', self::BATCH_CATEGORIES, Limits::MAX_BATCH_ITEMS, $deadline);
+        $events = $this->drainQueue($this->events, $owedEvents, '/v1/batch', self::BATCH_CATEGORIES, $this->maxBatchSize, $deadline);
         $logs = $this->drainOtlp($this->logs, $owedLogs, self::LOGS, $deadline);
         $spans = $this->drainOtlp($this->spans, $owedSpans, self::TRACES, $deadline);
 
@@ -200,7 +226,7 @@ final class Dispatcher
     /** A request carrying only the client report. */
     private function sendReport(?float $deadline): void
     {
-        if ($this->backoff->isHeld(self::BATCH_CATEGORIES) || self::expired($deadline)) {
+        if ($this->backoff->isHeld(self::BATCH_CATEGORIES) || $this->expired($deadline)) {
             return;
         }
         $built = $this->build('/v1/batch', [], true);
@@ -220,8 +246,30 @@ final class Dispatcher
      */
     private function unanswered(array $held, ?float $deadline): void
     {
-        $rest = self::expired($deadline) ? [...self::ERROR_CATEGORIES, ...self::BATCH_CATEGORIES, ...self::OTLP_CATEGORIES] : self::OTLP_CATEGORIES;
-        $this->backoff->hold(array_values(array_diff($rest, $held)), self::UNANSWERED_HOLD_SECONDS);
+        $rest = $this->expired($deadline) ? [...self::ERROR_CATEGORIES, ...self::BATCH_CATEGORIES, ...self::OTLP_CATEGORIES] : self::OTLP_CATEGORIES;
+        $this->hold(array_values(array_diff($rest, $held)), self::UNANSWERED_HOLD_SECONDS);
+        $this->batchSize = max(1, intdiv($this->batchSize, 2));
+    }
+
+    /**
+     * Hold here, and for the requests that follow this one.
+     *
+     * @param list<string> $categories
+     */
+    private function hold(array $categories, int $seconds = 0, bool $floor = false): void
+    {
+        $this->backoff->hold($categories, $seconds, $floor);
+        $this->shared?->write($this->backoff->held($categories));
+    }
+
+    /**
+     * @param list<string> $categories
+     */
+    private function succeeded(array $categories): void
+    {
+        $this->backoff->succeeded($categories);
+        $this->shared?->clear($categories);
+        $this->batchSize = $this->maxBatchSize;
     }
 
     /**
@@ -238,9 +286,9 @@ final class Dispatcher
         foreach ($owed as $entry) {
             $waiting[spl_object_id($entry)] = true;
         }
-        $limit = $maxItems;
+        $limit = min($maxItems, $this->batchSize);
 
-        while (!$this->stopped && !$this->backoff->isHeld($categories) && !self::expired($deadline)) {
+        while (!$this->stopped && !$this->backoff->isHeld($categories) && !$this->expired($deadline)) {
             $remaining = array_values(array_filter($queue->peek(), static fn (Entry $entry): bool => isset($waiting[spl_object_id($entry)])));
             if ($remaining === []) {
                 break;
@@ -252,7 +300,7 @@ final class Dispatcher
                 foreach ($result['accepted'] as $entry) {
                     unset($waiting[spl_object_id($entry)]);
                 }
-                $limit = $maxItems;
+                $limit = min($maxItems, $this->batchSize);
                 continue;
             }
             if ($result['kind'] === 'split') {
@@ -261,7 +309,7 @@ final class Dispatcher
                     $queue->remove($chunk);
                     $this->reports->record('invalid', $chunk[0]->category);
                     $this->logger->warn("dropped one {$endpoint} record the server refused as too large");
-                    $limit = $maxItems;
+                    $limit = min($maxItems, $this->batchSize);
                     continue;
                 }
                 $limit = max(1, intdiv(\count($chunk), 2));
@@ -298,23 +346,23 @@ final class Dispatcher
                 $delivery = $this->send($endpoint, $built['body'], $gzip, $deadline);
                 $decision = $delivery['status'] === 0
                     ? ResponsePolicy::networkFailure()
-                    : ResponsePolicy::decide($delivery['status'], $delivery['body'], $delivery['retryAfter'], $delivery['categories']);
+                    : ResponsePolicy::decide($delivery['status'], $delivery['body'], $delivery['retryAfter'], $delivery['categories'], $delivery['contentType']);
 
                 $wait = $otlp ? min($decision->wait, self::MAX_OTLP_HOLD_SECONDS) : $decision->wait;
                 if ($otlp && $delivery['retryAfter'] === 0 && \in_array($delivery['status'], [429, 502, 503, 504], true) && $inline < self::OTLP_INLINE_RETRIES) {
                     // OTLP/HTTP retries these with backoff; a short one fits inside the flush. A
                     // Retry-After the server sent is a hold, kept like any other.
                     $pause = 0.1 * 2 ** $inline;
-                    if ($deadline === null || microtime(true) + $pause < $deadline - self::MIN_REQUEST_SECONDS) {
+                    if ($deadline === null || $this->clock->now() + $pause < $deadline - self::MIN_REQUEST_SECONDS) {
                         ++$inline;
-                        usleep((int) ($pause * 1_000_000));
+                        $this->clock->sleep($pause);
                         continue;
                     }
                 }
 
                 switch ($decision->action) {
                     case Decision::DROP:
-                        $this->backoff->succeeded($categories);
+                        $this->succeeded($categories);
                         $queue->remove($entries);
                         if ($decision->code === 'ok') {
                             if ($otlp) {
@@ -346,7 +394,7 @@ final class Dispatcher
                             continue 2;
                         }
                         // Already uncompressed and still "invalid gzip": the body is the problem.
-                        $this->backoff->succeeded($categories);
+                        $this->succeeded($categories);
                         $queue->remove($entries);
                         $this->refused($endpoint, $decision->code, $entries);
 
@@ -374,7 +422,7 @@ final class Dispatcher
 
                     case Decision::HOLD:
                         $held = ResponsePolicy::holdCategories($categories, $decision->categories);
-                        $this->backoff->hold($held, $wait);
+                        $this->hold($held, $wait);
                         if ($otlp) {
                             $this->logger->warn("the server asked for less on {$endpoint} (".Bytes::truncate($decision->code, 128).'); sending is paused');
                         } elseif ($decision->billing) {
@@ -392,6 +440,13 @@ final class Dispatcher
                         return ['kind' => 'retry'];
 
                     default: // Decision::RETRY
+                        if ($decision->code === ResponsePolicy::NOT_INGEST) {
+                            // A portal's or a proxy's page: the queue is kept and none of its retries are used.
+                            $this->logger->warn("{$endpoint} was answered by something other than the ingest host ({$delivery['status']}, an HTML page); sending is paused");
+                            $this->hold($categories, $wait);
+
+                            return ['kind' => 'retry'];
+                        }
                         $network = $decision->code === 'network';
                         $attempts = 0;
                         foreach ($entries as $entry) {
@@ -407,14 +462,18 @@ final class Dispatcher
                                 $this->reports->record('send_error', $entry->category);
                             }
                             $queue->remove($entries);
-                            $this->backoff->succeeded($categories);
+                            $this->succeeded($categories);
                             if ($network) {
                                 $this->unanswered([], $deadline);
                             }
 
                             return ['kind' => 'answered', 'accepted' => []];
                         }
-                        $this->backoff->hold($categories, $wait, floor: true);
+                        // The first answer that says "not stored" is retried by the next flush; a second
+                        // one, a wait the server asked for, or no answer at all backs off.
+                        if ($network || $wait > 0 || $attempts > 1) {
+                            $this->hold($categories, $wait, floor: true);
+                        }
                         if ($network) {
                             $this->unanswered($categories, $deadline);
                         }
@@ -480,14 +539,16 @@ final class Dispatcher
     /**
      * One attempt, bounded, never throwing.
      *
-     * @return array{status: int, body: mixed, retryAfter: int, categories: string|null}
+     * @return array{status: int, body: mixed, retryAfter: int, categories: string|null, contentType: string|null}
      */
     private function send(string $endpoint, string $body, bool $gzip, ?float $deadline): array
     {
         $timeout = $this->requestTimeoutMs;
         if ($deadline !== null) {
-            $timeout = (int) max(1, min($timeout, floor(($deadline - microtime(true)) * 1000)));
+            $timeout = (int) max(1, min($timeout, floor(($deadline - $this->clock->now()) * 1000)));
         }
+        ++$this->overhead['requests'];
+        $this->overhead['bytes_raw'] += \strlen($body);
         $headers = ['Content-Type' => 'application/json', 'Authorization' => 'Bearer '.$this->key, 'User-Agent' => Version::LIB.'/'.Version::VERSION];
         if ($gzip && \strlen($body) >= self::GZIP_THRESHOLD_BYTES && \function_exists('gzencode')) {
             $compressed = gzencode($body, 6);
@@ -496,6 +557,8 @@ final class Dispatcher
                 $headers['Content-Encoding'] = 'gzip';
             }
         }
+
+        $this->overhead['bytes_sent'] += \strlen($body);
 
         try {
             $response = $this->transport->send($this->host.$endpoint, $headers, $body, $timeout);
@@ -518,6 +581,7 @@ final class Dispatcher
             'body' => $parsed,
             'retryAfter' => ResponsePolicy::parseRetryAfter($response->header('retry-after')),
             'categories' => $response->header('x-ratelimit-categories'),
+            'contentType' => $response->header('content-type'),
         ];
     }
 
@@ -553,13 +617,15 @@ final class Dispatcher
         // Who sent the request. The server files the client report under it, and without it every
         // count this SDK reports lands under an empty library name.
         $parts[] = '"context":'.json_encode(['$lib' => Version::LIB, '$lib_version' => Version::VERSION], \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES);
+        $parts[] = '"sent_at":"'.Clock::iso().'"';
 
         $taken = null;
         if ($withReport) {
             $report = $this->reports->snapshot();
             if ($report !== null) {
-                $parts[] = '"client_report":'.json_encode($report['body'], \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES);
+                $parts[] = '"client_report":'.json_encode($report['body'] + ['overhead' => $this->overhead], \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES);
                 $taken = $report['taken'];
+                $this->overhead = ['requests' => 0, 'bytes_raw' => 0, 'bytes_sent' => 0, 'queue_high_water' => $this->pending()];
             }
         }
 
@@ -587,9 +653,9 @@ final class Dispatcher
         return '{"'.($logs ? 'resourceLogs' : 'resourceSpans').'":[{"resource":'.$this->resource.',"'.($logs ? 'scopeLogs' : 'scopeSpans').'":['.implode(',', $scopes).']}]}';
     }
 
-    private static function expired(?float $deadline): bool
+    private function expired(?float $deadline): bool
     {
-        return $deadline !== null && microtime(true) >= $deadline - self::MIN_REQUEST_SECONDS;
+        return $deadline !== null && $this->clock->now() >= $deadline - self::MIN_REQUEST_SECONDS;
     }
 
     /**

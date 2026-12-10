@@ -30,19 +30,36 @@ final class SpecFile
     }
 
     /**
-     * The fixture's cases, keyed by name so PHPUnit reports each one by what it checks.
+     * The capabilities `tasalio-spec.json` declares. A case tagged with another one is not this SDK's to run.
+     *
+     * @return list<string>
+     */
+    public static function capabilities(): array
+    {
+        $manifest = json_decode((string) file_get_contents(__DIR__.'/../../tasalio-spec.json'), true, 16, \JSON_THROW_ON_ERROR);
+        $declared = \is_array($manifest) ? ($manifest['capabilities'] ?? null) : null;
+
+        return \is_array($declared) ? array_values(array_filter($declared, is_string(...))) : [];
+    }
+
+    /**
+     * The fixture's cases this SDK's capabilities cover, keyed by name so PHPUnit reports each one by what it checks.
      *
      * @return array<string, array{0: array<string, mixed>}>
      */
     public static function cases(string $name, string $key = 'cases'): array
     {
         $out = [];
+        $capabilities = self::capabilities();
         $cases = self::load($name)[$key] ?? [];
         if (!\is_array($cases)) {
             return $out;
         }
         foreach ($cases as $i => $case) {
             if (!\is_array($case)) {
+                continue;
+            }
+            if (isset($case['capability']) && !\in_array($case['capability'], $capabilities, true)) {
                 continue;
             }
             /** @var array<string, mixed> $case */

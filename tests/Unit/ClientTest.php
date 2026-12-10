@@ -66,12 +66,15 @@ final class ClientTest extends TestCase
         $client->log('info', 'hello');
         $client->startSpan('work', static fn () => null);
         $client->checkIn('nightly');
+        $token = str_repeat('0f', 16);
+        $client->checkIn($token);
 
         self::assertTrue($client->flush());
-        self::assertSame(['/v1/check-ins/nightly', '/v1/errors', '/v1/batch', '/v1/logs', '/v1/traces'], array_column($transport->requests, 'path'));
+        self::assertSame(['/v1/errors', '/v1/batch', '/v1/logs', '/v1/traces', '/v1/check-ins', '/v1/check-ins/'.$token], array_column($transport->requests, 'path'));
         foreach ($transport->requests as $request) {
             self::assertSame('tasalio-php/'.Version::VERSION, $request['headers']['user-agent'] ?? null);
-            self::assertSame($request['path'] === '/v1/check-ins/nightly' ? null : 'Bearer tsl_sk_unit', $request['headers']['authorization'] ?? null);
+            // A token is its ping's only credential.
+            self::assertSame($request['path'] === '/v1/check-ins/'.$token ? null : 'Bearer tsl_sk_unit', $request['headers']['authorization'] ?? null);
         }
     }
 

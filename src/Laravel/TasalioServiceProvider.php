@@ -35,7 +35,9 @@ use Monolog\Logger;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 use Tasalio\Client;
+use Tasalio\Internal\Heartbeats;
 use Tasalio\Internal\Privacy;
+use Tasalio\Internal\Redactor;
 use Tasalio\Internal\Sql;
 use Tasalio\Monolog\TasalioHandler;
 use Tasalio\Span;
@@ -94,6 +96,7 @@ final class TasalioServiceProvider extends ServiceProvider
                 return;
             }
             $this->reporting = true;
+            $this->client->guard(fn () => $this->client->redactKeys(\Closure::bind(fn (): array => $this->dontFlash, $handler, Handler::class)()));
             $handler->reportable(function (\Throwable $error): void {
                 $this->client->guard(function () use ($error): void {
                     $context = self::app()->make(Context::class)->all();
@@ -101,6 +104,9 @@ final class TasalioServiceProvider extends ServiceProvider
                 });
             });
         });
+
+        // The handler holds the names the app never flashes back; an app that tracks before it fails needs them from the start.
+        $this->app->booted(fn () => $this->client->guard(fn () => $this->app->make(ExceptionHandler::class)));
 
         $integrations = (array) $this->app->make(Config::class)->get('tasalio.integrations', []);
         $on = static fn (string $name): bool => ($integrations[$name] ?? true) !== false;
@@ -364,37 +370,58 @@ final class TasalioServiceProvider extends ServiceProvider
     }
 
     /**
-     * Scheduled tasks are units of their own, and `->tasalioMonitor($token)` on a task reports each
-     * run to that heartbeat monitor.
+     * Scheduled tasks are units of their own, and `->tasalioMonitor()` on a task checks each run in to
+     * the heartbeat of that handle, which the start creates or updates from the task's own schedule.
+     * Without a handle it is the task's name. `$monitor` adds to what is sent: `name`, `grace`.
      *
      * @param \Closure(string, \Closure): void $listen
      */
     private function monitorSchedule(\Closure $listen): void
     {
         $client = $this->client;
-        ScheduledEvent::macro('tasalioMonitor', function (string $token) use ($client): ScheduledEvent {
+        ScheduledEvent::macro('tasalioMonitor', function (?string $handle = null, array $monitor = []) use ($client): ScheduledEvent {
             /** @var ScheduledEvent $this */
             $event = $this;
-            /** @var string $run */
             $run = '';
-            $finished = static function () use (&$run): string {
-                return $run !== '' ? $run : (string) getenv('TASALIO_SCHEDULE_RUN_ID');
+            $began = 0;
+            // Read when the task runs: what follows `->tasalioMonitor()` in the chain still counts.
+            $handle = static function () use ($client, $event, $handle): ?string {
+                $name = $event->description ?: (string) preg_replace('/^.*?\bartisan\W+/', '', (string) $event->command);
+
+                return $client->handleFor($handle ?? $name, $event->isRepeatable());
             };
 
             return $this
-                ->before(static function () use ($client, $token, $event, &$run): void {
+                ->before(static function () use ($client, $handle, $monitor, $event, &$run, &$began): void {
+                    if (($id = $handle()) === null) {
+                        return;
+                    }
                     $run = bin2hex(random_bytes(16));
+                    $began = hrtime(true);
                     if ($event->runInBackground) {
                         // A background task finishes in `schedule:finish`, a child process that inherits $_ENV.
                         $_ENV['TASALIO_SCHEDULE_RUN_ID'] = $run;
                     }
-                    $client->checkIn($token, 'start', ['runId' => $run]);
+                    $zone = $event->timezone instanceof \DateTimeZone ? $event->timezone->getName() : $event->timezone;
+                    $config = array_filter(['schedule' => $event->expression, 'timezone' => $zone]);
+                    foreach ($monitor as $name => $value) {
+                        $config[(string) $name] = $value;
+                    }
+                    $client->checkIn($id, 'start', ['runId' => $run, 'monitor' => $config]);
+                    $client->sendCheckIns();
                 })
-                ->onSuccess(static function () use ($client, $token, $finished): void {
-                    $client->checkIn($token, 'ok', ['runId' => $finished()]);
-                })
-                ->onFailure(static function () use ($client, $token, $finished): void {
-                    $client->checkIn($token, 'fail', ['runId' => $finished()]);
+                ->after(static function () use ($client, $handle, $event, &$run, &$began): void {
+                    if (($id = $handle()) === null) {
+                        return;
+                    }
+                    $code = $event->exitCode ?? 0;
+                    $output = $code !== 0 && $event->output !== $event->getDefaultOutput() && is_file($event->output)
+                        ? file_get_contents($event->output, false, null, max(0, (int) filesize($event->output) - Heartbeats::MAX_OUTPUT_BYTES - Redactor::SLACK_BYTES))
+                        : '';
+                    $client->checkIn($id, $code, [
+                        'runId' => $run !== '' ? $run : (string) getenv('TASALIO_SCHEDULE_RUN_ID'),
+                        'output' => $output === false ? '' : $output,
+                    ] + ($began > 0 ? ['durationMs' => (hrtime(true) - $began) / 1e6] : []));
                 });
         });
         $listen(ScheduledTaskStarting::class, function (ScheduledTaskStarting $event): void {

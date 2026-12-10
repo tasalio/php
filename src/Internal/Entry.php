@@ -19,6 +19,9 @@ final class Entry
     /** Attempts so far, so a chunk that keeps failing is eventually let go. */
     public int $attempts = 0;
 
+    /** Its place in the queue that holds it. */
+    public int $seq = 0;
+
     private function __construct(
         public readonly string $category,
         public readonly string $json,

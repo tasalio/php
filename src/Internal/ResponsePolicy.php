@@ -31,11 +31,24 @@ final class ResponsePolicy
     /** What a 503 waits when the server gives no `Retry-After`. */
     public const UNAVAILABLE_WAIT_SECONDS = 10;
 
+    /** The longest a `Retry-After` or `X-RateLimit-Categories` wait is honoured; only a monthly cap holds longer. */
+    public const MAX_WAIT_SECONDS = 3600;
+
+    /** The code of an answer that did not come from ingest: a captive portal's or a proxy's page. */
+    public const NOT_INGEST = 'not_ingest';
+
+    /** How long sending pauses after one. It uses none of the retry budget, and a flush does not lift it. */
+    public const NOT_INGEST_WAIT_SECONDS = 300;
+
     /**
      * @param int $retryAfter `Retry-After`, already resolved to seconds by {@see parseRetryAfter()}
      */
-    public static function decide(int $status, mixed $body, int $retryAfter = 0, ?string $rateLimitCategories = null): Decision
+    public static function decide(int $status, mixed $body, int $retryAfter = 0, ?string $rateLimitCategories = null, ?string $contentType = null): Decision
     {
+        // Ingest never answers HTML, whatever the status says.
+        if ($contentType !== null && stripos($contentType, 'text/html') !== false) {
+            return new Decision(Decision::RETRY, self::NOT_INGEST_WAIT_SECONDS, self::NOT_INGEST);
+        }
         $payload = \is_array($body) ? $body : [];
         // Two 400s come from a listener in front of the controllers and use `message`; everything
         // else uses `error`. Reading only `error` mishandles the SDK's own bad gzip.
@@ -74,6 +87,11 @@ final class ResponsePolicy
             return new Decision(Decision::SHUTDOWN, 0, $code);
         }
 
+        // A proxy gave up waiting for the body, so nothing was stored.
+        if ($status === 408) {
+            return new Decision(Decision::RETRY, min($retryAfter, self::MAX_WAIT_SECONDS), $code);
+        }
+
         if ($status === 413) {
             return new Decision(Decision::SPLIT, 0, $code);
         }
@@ -85,7 +103,7 @@ final class ResponsePolicy
             $serverWait = $named !== null && $named['seconds'] > 0 ? $named['seconds'] : $retryAfter;
             $wait = $billing
                 ? ($serverWait > 0 ? min($serverWait, self::MONTHLY_HOLD_SECONDS) : self::MONTHLY_HOLD_SECONDS)
-                : $serverWait;
+                : min($serverWait, self::MAX_WAIT_SECONDS);
             $categories = $named !== null && $named['categories'] !== [] ? $named['categories'] : null;
 
             return new Decision(Decision::HOLD, $wait, $code, categories: $categories, billing: $billing);
@@ -98,10 +116,10 @@ final class ResponsePolicy
 
         // THE BATCH WAS NOT STORED. Treating 503 as success loses data.
         if ($status === 503) {
-            return new Decision(Decision::RETRY, $retryAfter > 0 ? $retryAfter : self::UNAVAILABLE_WAIT_SECONDS, $code);
+            return new Decision(Decision::RETRY, $retryAfter > 0 ? min($retryAfter, self::MAX_WAIT_SECONDS) : self::UNAVAILABLE_WAIT_SECONDS, $code);
         }
 
-        return new Decision(Decision::RETRY, $retryAfter, $code);
+        return new Decision(Decision::RETRY, min($retryAfter, self::MAX_WAIT_SECONDS), $code);
     }
 
     /** A request that never reached the server, or never got an answer. */

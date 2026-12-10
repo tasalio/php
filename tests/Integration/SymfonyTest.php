@@ -12,6 +12,7 @@ use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
 use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\DependencyInjection\Compiler\CompilerPassInterface;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Symfony\Component\DependencyInjection\Extension\Extension;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\EventDispatcher\EventDispatcherInterface;
@@ -28,6 +29,13 @@ use Symfony\Component\Messenger\MessageBusInterface;
 use Symfony\Component\Messenger\Transport\Receiver\ReceiverInterface;
 use Symfony\Component\Messenger\Worker;
 use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
+use Symfony\Component\Scheduler\Event\FailureEvent;
+use Symfony\Component\Scheduler\Event\PostRunEvent;
+use Symfony\Component\Scheduler\Event\PreRunEvent;
+use Symfony\Component\Scheduler\Generator\MessageContext;
+use Symfony\Component\Scheduler\Schedule;
+use Symfony\Component\Scheduler\ScheduleProviderInterface;
+use Symfony\Component\Scheduler\Trigger\TriggerInterface;
 use Symfony\Contracts\Service\ResetInterface;
 use Tasalio\Client;
 use Tasalio\Span;
@@ -190,6 +198,82 @@ final class SymfonyTest extends TestCase
         }
     }
 
+    public function testAScheduledMessageChecksInByHandleWithTheScheduleItRunsOn(): void
+    {
+        $subscriber = $this->kernel->getContainer()->get('test.subscriber');
+        self::assertInstanceOf(TasalioSubscriber::class, $subscriber);
+        $schedule = new class implements ScheduleProviderInterface {
+            public function getSchedule(): Schedule
+            {
+                return new Schedule();
+            }
+        };
+        $at = new \DateTimeImmutable('2026-03-01 03:30', new \DateTimeZone('Europe/Amsterdam'));
+        $nightly = new MessageContext('default', 'a', self::trigger('30 3 * * *'), $at, $at->modify('+1 day'));
+        $hourly = new MessageContext('default', 'b', self::trigger('every 3600 seconds'), $at, $at->modify('+1 hour'));
+        $often = new MessageContext('default', 'c', self::trigger('every 10 seconds'), $at, $at->modify('+10 seconds'));
+
+        $subscriber->scheduled(new PreRunEvent($schedule, $nightly, new NightlyReports()));
+        self::assertCount(1, $this->checkIns(), 'the start waits for the message to be handled');
+        $subscriber->scheduledDone(new PostRunEvent($schedule, $nightly, new NightlyReports(), null));
+        $subscriber->scheduled(new PreRunEvent($schedule, $hourly, new SyncOrders()));
+        $subscriber->scheduledFailed(new FailureEvent($schedule, $hourly, new SyncOrders(), new \DomainException('the warehouse is closed')));
+        $subscriber->scheduled(new PreRunEvent($schedule, $often, new SyncOrders()));
+        $subscriber->scheduled(new PreRunEvent($schedule, $nightly, new BrokenMessage()));
+        $this->client()->flush();
+
+        $sent = $this->checkIns();
+        self::assertSame([['nightly-reports', 'start'], ['nightly-reports', 'ok'], ['syncorders', 'start'], ['syncorders', 'fail']], array_map(static fn (array $c): array => [$c['handle'] ?? null, $c['status'] ?? null], $sent));
+        self::assertSame(['schedule' => '30 3 * * *', 'timezone' => 'Europe/Amsterdam'], $sent[0]['monitor'] ?? null);
+        self::assertSame(['interval_seconds' => 3600], $sent[2]['monitor'] ?? null);
+        self::assertSame([$sent[0]['runId'] ?? 0, $sent[2]['runId'] ?? 0], [$sent[1]['runId'] ?? 1, $sent[3]['runId'] ?? 1]);
+        self::assertIsInt($sent[1]['durationMs'] ?? null);
+        self::assertSame('DomainException: the warehouse is closed', $sent[3]['output'] ?? null);
+    }
+
+    public function testTheFormLoginPasswordParameterIsRedactedByItsExactName(): void
+    {
+        $this->client()->track('signed_in', ['_magic_word' => 'hunter2', 'magic_word_count' => 2]);
+        $this->client()->flush();
+
+        self::assertSame(['_magic_word' => '[Filtered]', 'magic_word_count' => 2], $this->transport->records('/v1/batch', 'batch')[0]['payload'] ?? null);
+    }
+
+    private function client(): Client
+    {
+        $client = $this->kernel->getContainer()->get(Client::class);
+        self::assertInstanceOf(Client::class, $client);
+
+        return $client;
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function checkIns(): array
+    {
+        return array_values(array_map(static fn (array $r): array => $r['body'], array_filter($this->transport->requests, static fn (array $r): bool => $r['path'] === '/v1/check-ins')));
+    }
+
+    private static function trigger(string $spec): TriggerInterface
+    {
+        return new class($spec) implements TriggerInterface {
+            public function __construct(private readonly string $spec)
+            {
+            }
+
+            public function __toString(): string
+            {
+                return $this->spec;
+            }
+
+            public function getNextRunDate(\DateTimeImmutable $run): ?\DateTimeImmutable
+            {
+                return null;
+            }
+        };
+    }
+
     public function testResetEndsAndSendsWhatIsStillOpen(): void
     {
         $subscriber = $this->kernel->getContainer()->get('test.subscriber');
@@ -211,6 +295,21 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     public function registerBundles(): iterable
     {
         return [new FrameworkBundle(), new TasalioBundle()];
+    }
+
+    /** The security bundle's configuration, without the bundle. */
+    protected function build(ContainerBuilder $container): void
+    {
+        $container->registerExtension(new class extends Extension {
+            public function getAlias(): string
+            {
+                return 'security';
+            }
+
+            public function load(array $configs, ContainerBuilder $container): void
+            {
+            }
+        });
     }
 
     public function getCacheDir(): string
@@ -244,7 +343,8 @@ final class TestKernel extends Kernel implements CompilerPassInterface
             'transports' => ['async' => ['dsn' => 'in-memory://', 'retry_strategy' => ['max_retries' => 0]]],
             'routing' => [BrokenMessage::class => 'async'],
         ]]);
-        $container->extension('tasalio', ['key' => 'tsl_sk_symfony', 'enabled' => true, 'options' => ['autoFlush' => false]]);
+        $container->extension('security', ['firewalls' => ['main' => ['form_login' => ['password_parameter' => '_magic_word']]]]);
+        $container->extension('tasalio', ['key' => 'tsl_sk_symfony', 'enabled' => true, 'heartbeats' => [NightlyReports::class => 'nightly-reports', SyncOrders::class => null], 'options' => ['autoFlush' => false, 'heartbeats' => true]]);
         $container->services()->set('test.transport', RecordingTransport::class)->factory([self::class, 'transport']);
         $container->services()->alias('test.subscriber', TasalioSubscriber::class)->public();
         $container->services()->alias('test.bus', 'messenger.default_bus')->public();
@@ -273,6 +373,14 @@ final class TestKernel extends Kernel implements CompilerPassInterface
 }
 
 final class BrokenMessage
+{
+}
+
+final class NightlyReports
+{
+}
+
+final class SyncOrders
 {
 }
 

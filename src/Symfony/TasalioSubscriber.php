@@ -45,12 +45,12 @@ final class TasalioSubscriber implements EventSubscriberInterface, ResetInterfac
     /** @var list<Span> the units running now, innermost last */
     private array $units = [];
 
-    /** @var array<string, string> scheduler message class => the run id of its current run */
+    /** @var array<string, array{string, int|float}> heartbeat handle => the run id of its current run and when it began */
     private array $runs = [];
 
     /**
-     * @param list<string>          $ignorePaths path prefixes that are not traced
-     * @param array<string, string> $heartbeats  scheduler message class => monitor token
+     * @param list<string>               $ignorePaths path prefixes that are not traced
+     * @param array<string, string|null> $heartbeats  scheduler message class => heartbeat handle, or null for the class name
      */
     public function __construct(private readonly Client $client, private readonly array $ignorePaths = [], private readonly array $heartbeats = [])
     {
@@ -236,32 +236,56 @@ final class TasalioSubscriber implements EventSubscriberInterface, ResetInterfac
     public function scheduled(PreRunEvent $event): void
     {
         $this->client->guard(function () use ($event): void {
-            $token = $this->heartbeats[$event->getMessage()::class] ?? null;
-            if ($token !== null) {
-                $this->runs[$token] = bin2hex(random_bytes(16));
-                $this->client->checkIn($token, 'start', ['runId' => $this->runs[$token]]);
+            $context = $event->getMessageContext();
+            $spec = (string) $context->trigger;
+            $every = $context->nextTriggerAt === null ? null : $context->nextTriggerAt->getTimestamp() - $context->triggeredAt->getTimestamp();
+            $cron = preg_match('/^\S+(\s+\S+){4}$/', $spec) === 1;
+            if (($handle = $this->handle($event->getMessage(), !$cron && $every !== null && $every < 60)) === null) {
+                return;
             }
+            $zone = $context->triggeredAt->getTimezone()->getName();
+            $this->runs[$handle] = [bin2hex(random_bytes(16)), hrtime(true)];
+            $this->client->checkIn($handle, 'start', ['runId' => $this->runs[$handle][0], 'monitor' => match (true) {
+                $cron => ['schedule' => $spec] + ($zone === 'UTC' || str_contains($zone, '/') ? ['timezone' => $zone] : []),
+                $every !== null => ['interval_seconds' => $every],
+                default => [],
+            }]);
+            $this->client->sendCheckIns();
         });
     }
 
     public function scheduledDone(PostRunEvent $event): void
     {
-        $this->client->guard(function () use ($event): void {
-            $token = $this->heartbeats[$event->getMessage()::class] ?? null;
-            if ($token !== null) {
-                $this->client->checkIn($token, 'ok', ['runId' => $this->runs[$token] ?? '']);
-            }
-        });
+        $this->client->guard(fn () => $this->finish($event->getMessage(), 'ok'));
     }
 
     public function scheduledFailed(FailureEvent $event): void
     {
-        $this->client->guard(function () use ($event): void {
-            $token = $this->heartbeats[$event->getMessage()::class] ?? null;
-            if ($token !== null) {
-                $this->client->checkIn($token, 'fail', ['runId' => $this->runs[$token] ?? '', 'body' => $event->getError()->getMessage()]);
-            }
-        });
+        $this->client->guard(fn () => $this->finish($event->getMessage(), 'fail', $event->getError()::class.': '.$event->getError()->getMessage()));
+    }
+
+    /** The handle the app gave the message's class, or its class name; null when it is not checked in. */
+    private function handle(object $message, bool $subMinute = false): ?string
+    {
+        if (!\array_key_exists($message::class, $this->heartbeats)) {
+            return null;
+        }
+
+        return $this->client->handleFor($this->heartbeats[$message::class] ?: substr((string) strrchr('\\'.$message::class, '\\'), 1), $subMinute);
+    }
+
+    /**
+     * @param 'ok'|'fail' $status
+     */
+    private function finish(object $message, string $status, string $output = ''): void
+    {
+        $handle = $this->handle($message);
+        if ($handle === null || !isset($this->runs[$handle])) {
+            return;
+        }
+        [$run, $began] = $this->runs[$handle];
+        unset($this->runs[$handle]);
+        $this->client->checkIn($handle, $status, ['runId' => $run, 'durationMs' => (hrtime(true) - $began) / 1e6, 'output' => $output]);
     }
 
     public function reset(): void

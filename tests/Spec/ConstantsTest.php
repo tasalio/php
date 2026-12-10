@@ -8,6 +8,9 @@ use PHPUnit\Framework\TestCase;
 use Tasalio\Internal\Ids;
 use Tasalio\Internal\InboundFilter;
 use Tasalio\Internal\Limits;
+use Tasalio\Internal\LogRecord;
+use Tasalio\Internal\Privacy;
+use Tasalio\Internal\Redactor;
 use Tasalio\Internal\Traits;
 
 /**
@@ -62,6 +65,46 @@ final class ConstantsTest extends TestCase
 
         self::assertSame($reports['reasons'], Limits::REPORT_REASONS);
         self::assertSame($reports['categories'], Limits::REPORT_CATEGORIES);
+    }
+
+    public function testOtlpLimitsMatchTheContract(): void
+    {
+        $otlp = self::section(SpecFile::load('limits.json'), 'otlp');
+
+        self::assertSame($otlp['maxAttributes'], LogRecord::MAX_ATTRIBUTES);
+        self::assertSame($otlp['maxKeyBytes'], LogRecord::MAX_KEY_BYTES);
+        self::assertSame($otlp['maxValueBytes'], LogRecord::MAX_VALUE_BYTES);
+        self::assertSame($otlp['maxLongValueBytes'], LogRecord::MAX_LONG_VALUE_BYTES);
+        self::assertSame($otlp['longValueKeys'], LogRecord::LONG_VALUE_KEYS);
+        self::assertSame($otlp['maxBodyTextBytes'], LogRecord::MAX_BODY_BYTES);
+        self::assertSame($otlp['maxNameBytes'], LogRecord::MAX_NAME_BYTES);
+        self::assertSame($otlp['maxDepth'], LogRecord::MAX_DEPTH);
+    }
+
+    public function testRedactionMirrorsTheContract(): void
+    {
+        self::assertSame(self::strings(SpecFile::load('redacted-keys.json')['keys'] ?? null), Redactor::KEYS);
+
+        $json = SpecFile::load('redact-patterns.json');
+        self::assertSame($json['mask'] ?? null, Redactor::MASK);
+        self::assertSame($json['minBytes'] ?? null, Redactor::MIN_BYTES);
+        $patterns = [];
+        self::assertIsArray($json['patterns'] ?? null);
+        foreach ($json['patterns'] as $pattern) {
+            self::assertIsArray($pattern);
+            self::assertIsString($pattern['name']);
+            self::assertIsString($pattern['pattern']);
+            self::assertIsString($pattern['flags']);
+            self::assertStringNotContainsString('%', $pattern['pattern']);
+            // `D`: a `$` is the end of the text and nothing before it, as the contract's engine reads it.
+            $patterns[$pattern['name']] = ['%'.$pattern['pattern'].'%'.$pattern['flags'].'D', $pattern['replace'], $pattern['check'] ?? null];
+        }
+        self::assertSame($patterns, Redactor::PATTERNS);
+    }
+
+    public function testBotUserAgentsMirrorTheContract(): void
+    {
+        self::assertSame(self::strings(SpecFile::load('bot-user-agents.json')['substrings'] ?? null), Privacy::BOT_USER_AGENTS);
     }
 
     public function testBlockedIdsAreTheListTheSdkRefuses(): void

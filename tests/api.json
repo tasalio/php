@@ -26,8 +26,9 @@
         "endRequest(mixed $status = 200): void",
         "carry(): array",
         "startUnit(mixed $name, mixed $options = []): Tasalio\\Span",
-        "checkIn(mixed $token, mixed $status = \"ok\", mixed $options = []): void",
-        "withHeartbeat(mixed $token, mixed $work): mixed",
+        "checkIn(mixed $handle, mixed $status = \"ok\", mixed $options = []): void",
+        "withHeartbeat(mixed $handle, mixed $work, mixed $options = []): mixed",
+        "startHeartbeat(mixed $handle, mixed $options = []): Tasalio\\Heartbeat",
         "scope(): Tasalio\\Scope",
         "withScope(mixed $work): mixed",
         "enterScope(): Tasalio\\Scope",
@@ -35,6 +36,10 @@
         "__destruct()",
         "flush(mixed $timeoutMs = null): bool",
         "close(mixed $timeoutMs = null): bool"
+    ],
+    "Tasalio\\Heartbeat": [
+        "tick(): void",
+        "stop(): void"
     ],
     "Tasalio\\Laravel\\Tasalio": [],
     "Tasalio\\Laravel\\TasalioServiceProvider": [
@@ -111,7 +116,7 @@
         "configure(Symfony\\Component\\Config\\Definition\\Configurator\\DefinitionConfigurator $definition): void",
         "prependExtension(Symfony\\Component\\DependencyInjection\\Loader\\Configurator\\ContainerConfigurator $container, Symfony\\Component\\DependencyInjection\\ContainerBuilder $builder): void",
         "loadExtension(array $config, Symfony\\Component\\DependencyInjection\\Loader\\Configurator\\ContainerConfigurator $container, Symfony\\Component\\DependencyInjection\\ContainerBuilder $builder): void",
-        "static client(array $options, ?Symfony\\Component\\Security\\Core\\Authentication\\Token\\Storage\\TokenStorageInterface $tokens = null): Tasalio\\Client"
+        "static client(array $options, ?Symfony\\Component\\Security\\Core\\Authentication\\Token\\Storage\\TokenStorageInterface $tokens = null, array $passwordParameters = []): Tasalio\\Client"
     ],
     "Tasalio\\Transport\\CurlTransport": [
         "__construct(?string $proxy = null, ?string $caBundle = null)",

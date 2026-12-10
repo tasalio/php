@@ -28,6 +28,7 @@ final class Span
     private bool $error = false;
     private string $message = '';
     private ?float $end = null;
+    private readonly int $began;
 
     /**
      * @internal spans are made by the client
@@ -45,6 +46,8 @@ final class Span
         public readonly float $start,
         private readonly ?\Closure $onEnd = null,
     ) {
+        // A start given in the past began that long ago.
+        $this->began = hrtime(true) - (int) (max(0.0, microtime(true) - $start) * 1e9);
     }
 
     /** A span that records nothing: real ids, sent nowhere. */
@@ -152,7 +155,8 @@ final class Span
         if ($this->end !== null) {
             return;
         }
-        $this->end = \is_float($at) || \is_int($at) ? max($this->start, (float) $at) : microtime(true);
+        // Measured on the monotonic clock: a wall clock that steps must not make a span negative or an hour long.
+        $this->end = \is_float($at) || \is_int($at) ? max($this->start, (float) $at) : $this->start + (hrtime(true) - $this->began) / 1e9;
         if ($this->onEnd !== null) {
             try {
                 ($this->onEnd)($this);

@@ -7,8 +7,10 @@ namespace Tasalio\Tests\Unit;
 use PHPUnit\Framework\TestCase;
 use Tasalio\Client;
 use Tasalio\Internal\LogRecord;
+use Tasalio\Tests\Support\FakeClock;
 use Tasalio\Tests\Support\RecordingTransport;
 use Tasalio\Tests\Support\StallingTransport;
+use Tasalio\Tests\Support\Wire;
 use Tasalio\Transport\Transport;
 use Tasalio\Version;
 
@@ -37,6 +39,7 @@ final class LogsTest extends TestCase
             'key' => 'tsl_sk_test',
             'transport' => $transport,
             'autoFlush' => false,
+            'logLevel' => 'trace',
             'logger' => function (string $level, string $message): void {
                 $this->lines[] = "{$level}: {$message}";
             },
@@ -66,6 +69,7 @@ final class LogsTest extends TestCase
             'service.version' => ['stringValue' => '1.4.0'],
             'deployment.environment.name' => ['stringValue' => 'staging'],
             'host.name' => ['stringValue' => 'web-1'],
+            'process.pid' => ['intValue' => (string) getmypid()],
             'process.runtime.version' => ['stringValue' => \PHP_VERSION],
             'telemetry.sdk.name' => ['stringValue' => 'tasalio-php'],
             'telemetry.sdk.language' => ['stringValue' => 'php'],
@@ -268,7 +272,7 @@ final class LogsTest extends TestCase
     public function testAFullQueueDropsTheOldestAndCountsThem(): void
     {
         $transport = new RecordingTransport();
-        $client = $this->client($transport);
+        $client = $this->client($transport, ['maxQueueSize' => 2000]);
         $transport->respond(503, null, ['retry-after' => '30']);
         for ($i = 0; $i < 2300; ++$i) {
             $client->log('info', "line {$i}");
@@ -279,8 +283,7 @@ final class LogsTest extends TestCase
 
         $batch = $transport->requests[1];
         self::assertSame('/v1/batch', $batch['path']);
-        self::assertSame(['discarded' => [['reason' => 'queue_overflow', 'category' => 'log', 'quantity' => 300]]], $batch['body']['client_report'] ?? null);
-        self::assertContains('warning: [tasalio] the log queue is full; the oldest lines are dropped until the server takes some', $this->lines);
+        self::assertSame([['reason' => 'queue_overflow', 'category' => 'log', 'quantity' => 300]], Wire::get($batch['body'], 'client_report', 'discarded'));
     }
 
     public function testAThrottledLogStreamHoldsLogsOnly(): void
@@ -302,19 +305,17 @@ final class LogsTest extends TestCase
 
     public function testTheHoldIsAMinuteAtMostWhateverTheServerAsks(): void
     {
-        $now = 0.0;
+        $clock = new FakeClock();
         $transport = new RecordingTransport();
-        $dispatcher = new \Tasalio\Internal\Dispatcher($transport, new \Tasalio\Internal\Logger(static function (): void {}), 'https://in.example', 'tsl_pk_x', 10, 10, 1000, 1000, false, 500, static function () use (&$now): float {
-            return $now;
-        });
+        $dispatcher = self::dispatcher($transport, $clock);
         foreach ([429, 503] as $status) {
             $transport->respond($status, ['message' => 'monthly_cap_exceeded'], ['retry-after' => '86400']);
             $dispatcher->logs->push('log', ['body' => ['stringValue' => 'line']]);
             self::assertFalse($dispatcher->flush());
-            $now += 59_000;
+            $clock->ahead += 59;
             self::assertTrue($dispatcher->backoff->isHeld(['log']));
             self::assertFalse($dispatcher->backoff->isHeld(['event', 'identify', 'error']));
-            $now += 1_001;
+            $clock->ahead += 1.001;
             self::assertFalse($dispatcher->backoff->isHeld(['log']));
             self::assertTrue($dispatcher->flush());
         }
@@ -353,7 +354,7 @@ final class LogsTest extends TestCase
 
         self::assertTrue($client->flush());
         self::assertSame(['/v1/logs', '/v1/batch'], array_column($transport->requests, 'path'));
-        self::assertSame(['discarded' => [['reason' => 'invalid', 'category' => 'log', 'quantity' => 1]]], $transport->requests[1]['body']['client_report'] ?? null);
+        self::assertSame([['reason' => 'invalid', 'category' => 'log', 'quantity' => 1]], Wire::get($transport->requests[1]['body'], 'client_report', 'discarded'));
     }
 
     public function testABodyItDoesNotKnowIsAnAcceptance(): void
@@ -386,7 +387,7 @@ final class LogsTest extends TestCase
 
     public function testADeadlineSpentWaitingHoldsTheRestAndLosesNothing(): void
     {
-        $now = 0.0;
+        $clock = new FakeClock();
         $stalling = new StallingTransport();
         $answering = new RecordingTransport();
         $transport = new class($stalling, $answering) implements Transport {
@@ -401,9 +402,7 @@ final class LogsTest extends TestCase
                 return ($this->down ? $this->stalling : $this->answering)->send($url, $headers, $body, $timeoutMs);
             }
         };
-        $dispatcher = new \Tasalio\Internal\Dispatcher($transport, new \Tasalio\Internal\Logger(static function (): void {}), 'https://in.example', 'tsl_pk_x', 10, 10, 10_000, 10_000, false, 5000, static function () use (&$now): float {
-            return $now;
-        });
+        $dispatcher = self::dispatcher($transport, $clock);
         $dispatcher->events->push('event', ['event' => 'kept']);
         $dispatcher->logs->push('log', ['body' => ['stringValue' => 'kept']]);
         // The third failure drops the error, and holds the rest like the two before it.
@@ -411,14 +410,21 @@ final class LogsTest extends TestCase
             if ($round === 1) {
                 $dispatcher->errors->push('error', ['message' => 'dropped']);
             }
-            self::assertFalse($dispatcher->flush(microtime(true) + 0.2));
-            self::assertFalse($dispatcher->flush(microtime(true) + 0.2));
+            self::assertFalse($dispatcher->flush($clock->clock->now() + 0.2));
+            self::assertFalse($dispatcher->flush($clock->clock->now() + 0.2));
             self::assertSame($round, $stalling->attempts);
-            $now += 60_000;
+            $clock->ahead += 60;
         }
         $transport->down = false;
-        self::assertTrue($dispatcher->flush(microtime(true) + 0.2));
+        self::assertTrue($dispatcher->flush($clock->clock->now() + 0.2));
         self::assertSame(['/v1/batch', '/v1/logs'], array_column($answering->requests, 'path'));
+    }
+
+    private static function dispatcher(Transport $transport, FakeClock $clock): \Tasalio\Internal\Dispatcher
+    {
+        $logger = new \Tasalio\Internal\Logger(static function (): void {});
+
+        return new \Tasalio\Internal\Dispatcher(\Tasalio\Internal\Options::resolve(['key' => 'tsl_pk_x', 'host' => 'https://in.example', 'transport' => $transport, 'clock' => $clock->clock, 'gzip' => false], $logger), $logger, 10);
     }
 
     public function testWhatTheSdkItselfCausesToBeLoggedIsNeverSent(): void

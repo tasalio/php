@@ -7,14 +7,21 @@ namespace Tasalio\Tests\Spec;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Tasalio\Internal\ResponsePolicy;
+use Tasalio\Tests\Support\RawServer;
+use Tasalio\Transport\CurlTransport;
 
 /**
  * Every row of `spec/fixtures/responses.json` through the decision function, headers included:
- * the action, the wait, the categories a hold covers, and whether it is a billing hold.
+ * the action, the wait, the categories a hold covers, and whether it is a billing hold. A row with a
+ * `fault` goes through the real transport first, against a socket that misbehaves that way. A row's
+ * `client` override is for client runtimes; this is a backend.
  */
 final class ResponsesTest extends TestCase
 {
+    use RawServer;
+
     private const NOW = 1_800_000_000;
+    private const TIMEOUT_MS = 400;
 
     /**
      * @return array<string, array{0: array<string, mixed>}>
@@ -37,15 +44,36 @@ final class ResponsesTest extends TestCase
         $retryAfter = self::header($headers, 'Retry-After');
         $categories = self::header($headers, 'X-RateLimit-Categories');
 
-        $decision = $case['status'] === 0
+        if (isset($case['fault'])) {
+            self::assertIsString($case['fault']);
+            $transport = new CurlTransport();
+            $host = $this->rawServer($case['fault'], \is_int($case['ms'] ?? null) ? $case['ms'] : 0);
+            $started = microtime(true);
+            $seen = $transport->send($host.'/v1/batch', ['Content-Type' => 'application/json'], '{"batch":[]}', self::TIMEOUT_MS)->status;
+            self::assertLessThan(self::TIMEOUT_MS / 1000 + 0.25, microtime(true) - $started, 'the request went past its one deadline');
+            if ($case['fault'] === 'close-idle-sockets') {
+                // The retry the row describes is the transport's own: the next request on that connection is answered.
+                self::assertSame(202, $seen);
+                self::assertSame(202, $transport->send($host.'/v1/batch', ['Content-Type' => 'application/json'], '{"batch":[]}', self::TIMEOUT_MS)->status);
+
+                return;
+            }
+            self::assertSame(0, $seen, 'a response that never finished is no answer, whatever its status line said');
+        }
+
+        $decision = $case['status'] === 0 || isset($case['fault'])
             ? ResponsePolicy::networkFailure()
-            : ResponsePolicy::decide($case['status'], $case['body'] ?? null, ResponsePolicy::parseRetryAfter($retryAfter, self::NOW), $categories);
+            : ResponsePolicy::decide($case['status'], $case['body'] ?? null, ResponsePolicy::parseRetryAfter($retryAfter, self::NOW), $categories, self::header($headers, 'Content-Type'));
 
         self::assertSame($case['action'], $decision->action);
         if (isset($case['degrade'])) {
             self::assertSame($case['degrade'], $decision->degrade);
         }
-        if (\array_key_exists('wait', $case)) {
+        if (($case['wait'] ?? null) === 'network') {
+            // Not ingest's answer: the queue is kept, no retry is used up, and sending waits five minutes.
+            self::assertSame(ResponsePolicy::NOT_INGEST, $decision->code);
+            self::assertSame(300, $decision->wait);
+        } elseif (\array_key_exists('wait', $case)) {
             // "escalating" means no server wait: the local schedule decides.
             self::assertSame($case['wait'] === 'escalating' ? 0 : $case['wait'], $decision->wait);
         }

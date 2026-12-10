@@ -11,9 +11,28 @@ namespace Tasalio\Internal;
  */
 final class Sql
 {
-    public static function mask(string $sql): string
+    /** The statement is cut to this before it is masked, so a megabyte of SQL costs what 16 KiB does. */
+    private const MAX_BYTES = 16_384;
+
+    /** Where `"…"` is a string and not an identifier. */
+    private const DOUBLE_QUOTED_STRINGS = ['mysql', 'mariadb'];
+
+    /**
+     * Every literal as `?`: `'…'` with its `E`, `X`, `N` or `B` prefix, `$tag$…$tag$`, `0x…`, numbers,
+     * and `"…"` on the databases that read it as a string. A literal the cut left open is masked to the end.
+     */
+    public static function mask(string $sql, string $system = ''): string
     {
-        $masked = preg_replace(["/'(?:[^'\\\\]|\\\\.|'')*'/s", '/(?<![\w$.])-?\d+(?:\.\d+)?\b/'], '?', Bytes::truncate($sql, 4096));
+        $patterns = [
+            '/\$((?:[A-Za-z_]\w*)?)\$.*?(?:\$\1\$|$)/sD',
+            "/(?:(?<!\w)[EeXxNnBb])?'(?:[^'\\\\]|\\\\.|'')*(?:'|$)/sD",
+            '/\b0[xX][0-9A-Fa-f]+\b/',
+            '/(?<![\w$.])-?\d+(?:\.\d+)?\b/',
+        ];
+        if (\in_array($system, self::DOUBLE_QUOTED_STRINGS, true)) {
+            array_splice($patterns, 2, 0, ['/"(?:[^"\\\\]|\\\\.|"")*(?:"|$)/sD']);
+        }
+        $masked = preg_replace($patterns, '?', Bytes::truncate($sql, self::MAX_BYTES));
 
         return \is_string($masked) ? $masked : '';
     }
@@ -32,6 +51,6 @@ final class Sql
     {
         $system = ['pgsql' => 'postgresql', 'postgres' => 'postgresql', 'sqlsrv' => 'microsoft.sql_server', 'oci' => 'oracle.db'][strtolower($system)] ?? strtolower($system);
 
-        return ['db.system.name' => $system, 'db.query.text' => self::mask($sql), 'db.operation.name' => self::operation($sql)];
+        return ['db.system.name' => $system, 'db.query.text' => self::mask($sql, $system), 'db.operation.name' => self::operation($sql)];
     }
 }

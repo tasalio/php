@@ -22,43 +22,36 @@ namespace Tasalio\Internal;
  */
 final class Normalizer
 {
-    public const REDACTED = '[Filtered]';
-
     /** Nested values visited in one normalize() call. An event the server accepts has far fewer. */
     private const MAX_NODES = 10_000;
 
-    /** Spec section 19: each entry matches as a run of whole words of the key. */
-    private const SENSITIVE = [
-        'password', 'passwd', 'pwd', 'secret', 'token', 'auth', 'authorization', 'api key', 'apikey', 'private key', 'jwt', 'bearer',
-        'session', 'session id', 'sessionid', 'sid', 'cookie', 'set cookie', 'csrf', 'xsrf', 'credential', 'credentials', 'card number',
-        'cvv', 'ssn', 'iban',
-    ];
+    private readonly Redactor $redactor;
+    /** Before a `before*` hook: nothing redacted yet, and strings cut with room for the redaction that follows it. */
+    private bool $raw = false;
 
     /**
-     * @param list<string> $redactedKeys     extra key fragments to redact, on top of the built-in set
-     * @param list<string> $propertyDenylist top-level keys dropped outright, by exact name
-     * @param int          $maxNodes         nested values visited in one normalize() call
-     * @param list<string> $unredacted       top-level keys never redacted
+     * @param int $maxNodes nested values visited in one normalize() call
      */
     public function __construct(
+        ?Redactor $redactor = null,
         private readonly int $maxStringBytes = Limits::MAX_STRING_BYTES,
         private readonly int $maxDepth = Limits::MAX_DEPTH,
         private readonly int $maxProperties = Limits::MAX_PROPERTIES_PER_EVENT,
-        private readonly array $redactedKeys = [],
-        private readonly array $propertyDenylist = [],
         private readonly int $maxNodes = self::MAX_NODES,
-        private readonly array $unredacted = [],
     ) {
+        $this->redactor = $redactor ?? new Redactor();
     }
 
     /**
      * @param array<array-key, mixed>                                                  $props
      * @param (callable(string, 'too_many_properties'|'truncated'|'depth'): void)|null $onDrop called for everything trimmed or discarded
+     * @param bool                                                                     $raw    for a `before*` hook to see: the same bounded copy, not yet redacted
      *
      * @return array<string, mixed>
      */
-    public function normalize(array $props, ?callable $onDrop = null): array
+    public function normalize(array $props, ?callable $onDrop = null, bool $raw = false): array
     {
+        $this->raw = $raw;
         $out = [];
         $count = 0;
         $budget = $this->maxNodes;
@@ -68,10 +61,6 @@ final class Normalizer
                 if ($onDrop !== null) {
                     $onDrop($key, 'too_many_properties');
                 }
-                continue;
-            }
-            // The caller's own instruction, so it is not reported the way a processing limit is.
-            if (\in_array($key, $this->propertyDenylist, true)) {
                 continue;
             }
             $out[$key] = $this->visit($key, $value, 1, new \SplObjectStorage(), $onDrop, $budget);
@@ -87,15 +76,11 @@ final class Normalizer
      */
     private function visit(string $key, mixed $value, int $depth, \SplObjectStorage $path, ?callable $onDrop, int &$budget): mixed
     {
-        if (($depth > 1 || !\in_array($key, $this->unredacted, true)) && self::isSensitiveKey($key, $this->redactedKeys)) {
-            return self::REDACTED;
+        if (!$this->raw && $this->redactor->isSensitiveKey($key)) {
+            return Redactor::MASK;
         }
         if (\is_string($value)) {
-            if (\strlen($value) > $this->maxStringBytes && $onDrop !== null) {
-                $onDrop($key, 'truncated');
-            }
-
-            return Bytes::truncate($value, $this->maxStringBytes);
+            return $this->text($key, $value, $onDrop);
         }
         if (\is_float($value)) {
             // NAN and INF are not JSON and would make the whole request body unencodable.
@@ -146,7 +131,7 @@ final class Normalizer
             return $value->name;
         }
         if ($value instanceof \Throwable) {
-            return ['name' => $value::class, 'message' => Bytes::truncate($value->getMessage(), $this->maxStringBytes)];
+            return ['name' => $value::class, 'message' => $this->text($key, $value->getMessage(), null)];
         }
         if ($value::class !== \stdClass::class) {
             return get_debug_type($value);
@@ -197,51 +182,50 @@ final class Normalizer
     }
 
     /**
-     * For flat maps that are not normalised: traits and span attributes.
+     * A flat map already validated, such as traits: redacted by key and by value, otherwise as it was.
      *
-     * @template T
+     * @param array<string, mixed> $map
      *
-     * @param array<string, T> $values
-     *
-     * @return array<string, T|string>
+     * @return array<string, mixed>
      */
-    public function redact(array $values): array
+    public function redact(array $map): array
     {
-        foreach ($values as $key => $value) {
-            if (!\in_array($key, $this->unredacted, true) && self::isSensitiveKey($key, $this->redactedKeys)) {
-                $values[$key] = self::REDACTED;
+        foreach ($map as $key => $value) {
+            if ($this->redactor->isSensitiveKey($key)) {
+                $map[$key] = Redactor::MASK;
+            } elseif (\is_string($value)) {
+                $map[$key] = $this->redactor->value($value);
             }
         }
 
-        return $values;
+        return $map;
     }
 
-    /**
-     * @param list<string> $extra
-     */
-    public static function isSensitiveKey(string $key, array $extra = []): bool
+    /** A string that is sent on its own: a message, a name, a line of output. */
+    public function string(string $value, int $maxBytes): string
     {
-        $words = ' '.implode(' ', self::words($key)).' ';
-        foreach ([...self::SENSITIVE, ...$extra] as $entry) {
-            $run = implode(' ', self::words($entry));
-            if ($run !== '' && str_contains($words, ' '.$run.' ')) {
-                return true;
-            }
+        return $this->redactor->text($value, $maxBytes);
+    }
+
+    public function isSensitiveKey(string $key): bool
+    {
+        return $this->redactor->isSensitiveKey($key);
+    }
+
+    private function text(string $key, string $value, ?callable $onDrop): string
+    {
+        if ($this->raw) {
+            return Bytes::truncate($value, $this->maxStringBytes + Redactor::SLACK_BYTES);
+        }
+        $text = $this->redactor->wide($value, $this->maxStringBytes);
+        if (\strlen($text) <= $this->maxStringBytes) {
+            return $text;
+        }
+        if ($onDrop !== null) {
+            $onDrop($key, 'truncated');
         }
 
-        return false;
-    }
-
-    /**
-     * `userToken`, `user_token` and `X-User-Token` are all `user token`.
-     *
-     * @return list<string>
-     */
-    private static function words(string $key): array
-    {
-        $split = preg_replace('/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/', ' ', $key) ?? $key;
-
-        return array_values(array_filter(preg_split('/[\s_.\-]+/', strtolower($split)) ?: [], static fn (string $w): bool => $w !== ''));
+        return Bytes::truncate($text, $this->maxStringBytes);
     }
 
     /**
@@ -280,10 +264,11 @@ final class Normalizer
      *
      * @param array<array-key, mixed>       $tags
      * @param (callable(string): void)|null $onDrop
+     * @param bool                          $raw    as for normalize()
      *
      * @return array<string, string>
      */
-    public function tags(array $tags, ?callable $onDrop = null): array
+    public function tags(array $tags, ?callable $onDrop = null, bool $raw = false): array
     {
         $out = [];
         $count = 0;
@@ -299,7 +284,11 @@ final class Normalizer
             if ($text === null) {
                 continue;
             }
-            $out[Bytes::truncate($key, Limits::MAX_TAG_KEY_BYTES)] = self::isSensitiveKey($key, $this->redactedKeys) ? self::REDACTED : Bytes::truncate($text, Limits::MAX_TAG_VALUE_BYTES);
+            $out[Bytes::truncate($key, Limits::MAX_TAG_KEY_BYTES)] = match (true) {
+                $raw => Bytes::truncate($text, Limits::MAX_TAG_VALUE_BYTES + Redactor::SLACK_BYTES),
+                $this->redactor->isSensitiveKey($key) => Redactor::MASK,
+                default => $this->redactor->text($text, Limits::MAX_TAG_VALUE_BYTES),
+            };
             ++$count;
         }
 

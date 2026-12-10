@@ -13,24 +13,32 @@ use Tasalio\Transport\Transport;
  */
 final class RecordingTransport implements Transport
 {
-    /** @var list<array{url: string, path: string, headers: array<string, string>, body: array<string, mixed>, gzip: bool}> */
+    /** @var list<array{url: string, path: string, headers: array<string, string>, body: array<string, mixed>, gzip: bool, raw: string}> */
     public array $requests = [];
 
-    /** @var list<array{0: Response|\Throwable, 1: string|null}> */
+    /** @var list<array{0: Response|\Throwable, 1: string|null, 2: int}> */
     private array $script = [];
+
+    /** How long the answers served so far were held (`delayMs`). The wait is counted, not slept. */
+    public int $waitedMs = 0;
 
     /**
      * @param array<string, string> $headers
      * @param string|null           $endpoint the path this answers, or null for whichever comes next
      */
-    public function respond(int $status, mixed $body = null, array $headers = [], ?string $endpoint = null): void
+    public function respond(int $status, mixed $body = null, array $headers = [], ?string $endpoint = null, int $delayMs = 0): void
     {
-        $this->script[] = [new Response($status, $headers, $body === null ? '' : json_encode($body, \JSON_THROW_ON_ERROR)), $endpoint];
+        $text = match (true) {
+            $body === null => '',
+            \is_string($body) => $body,
+            default => json_encode($body, \JSON_THROW_ON_ERROR),
+        };
+        $this->script[] = [new Response($status, array_change_key_case($headers, \CASE_LOWER), $text), $endpoint, $delayMs];
     }
 
     public function fail(\Throwable $error): void
     {
-        $this->script[] = [$error, null];
+        $this->script[] = [$error, null, 0];
     }
 
     public function send(string $url, array $headers, string $body, int $timeoutMs): Response
@@ -44,9 +52,10 @@ final class RecordingTransport implements Transport
         $path = \is_string($path) ? $path : '';
 
         $next = new Response(202, [], '{"received":1,"rejected":0,"errors":[]}');
-        foreach ($this->script as $i => [$answer, $endpoint]) {
+        foreach ($this->script as $i => [$answer, $endpoint, $delayMs]) {
             if ($endpoint === null || str_ends_with($path, $endpoint)) {
                 $next = $answer;
+                $this->waitedMs += $delayMs;
                 array_splice($this->script, $i, 1);
                 break;
             }
@@ -55,7 +64,7 @@ final class RecordingTransport implements Transport
             throw $next;
         }
         /** @var array<string, mixed> $decoded */
-        $this->requests[] = ['url' => $url, 'path' => $path, 'headers' => $headers, 'body' => $decoded, 'gzip' => $gzip];
+        $this->requests[] = ['url' => $url, 'path' => $path, 'headers' => $headers, 'body' => $decoded, 'gzip' => $gzip, 'raw' => \is_string($text) ? $text : ''];
 
         return $next;
     }
@@ -88,13 +97,31 @@ final class RecordingTransport implements Transport
      */
     public function spans(): array
     {
+        return $this->otlp('/v1/traces', 'resourceSpans', 'scopeSpans', 'spans');
+    }
+
+    /**
+     * Every record sent to /v1/logs.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function logs(): array
+    {
+        return $this->otlp('/v1/logs', 'resourceLogs', 'scopeLogs', 'logRecords');
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function otlp(string $path, string $resources, string $scopes, string $records): array
+    {
         $out = [];
-        foreach ($this->records('/v1/traces', 'resourceSpans') as $resource) {
-            foreach (\is_array($resource['scopeSpans'] ?? null) ? $resource['scopeSpans'] : [] as $scope) {
-                $spans = Wire::get($scope, 'spans');
-                foreach (\is_array($spans) ? $spans : [] as $span) {
-                    /** @var array<string, mixed> $span */
-                    $out[] = $span;
+        foreach ($this->records($path, $resources) as $resource) {
+            foreach (\is_array($resource[$scopes] ?? null) ? $resource[$scopes] : [] as $scope) {
+                $found = Wire::get($scope, $records);
+                foreach (\is_array($found) ? $found : [] as $record) {
+                    /** @var array<string, mixed> $record */
+                    $out[] = $record;
                 }
             }
         }
