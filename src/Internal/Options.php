@@ -258,7 +258,7 @@ final class Options
             release: $release,
             environment: $text('environment', 'TASALIO_ENVIRONMENT') ?: 'production',
             service: self::service($text('service', 'TASALIO_SERVICE'), $read('OTEL_SERVICE_NAME')),
-            serverName: $text('serverName') ?: (self::string(self::call('gethostname')) ?? ''),
+            serverName: $text('serverName'),
             initialScope: self::initialScope($options['initialScope'] ?? null, $logger),
             flushAt: $flushAt,
             flushIntervalMs: $clampInt('flushIntervalMs', 100, 3_600_000, 5_000),

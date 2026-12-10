@@ -86,6 +86,22 @@ final class LogsTest extends TestCase
         self::assertEqualsWithDelta(microtime(true), (float) $record['timeUnixNano'] / 1e9, 5);
     }
 
+    public function testTheHostNameIsSentOnlyWhenTheAppSetsServerName(): void
+    {
+        $transport = new RecordingTransport();
+        $client = $this->client($transport);
+        $client->log('info', 'placed');
+        $client->track('order_created');
+        $client->captureMessage('declined');
+        self::assertTrue($client->flush());
+
+        foreach ([...$transport->records('/v1/batch', 'batch'), ...$transport->records('/v1/errors', 'errors')] as $record) {
+            self::assertIsArray($record['context'] ?? null);
+            self::assertArrayNotHasKey('$server_name', $record['context']);
+        }
+        self::assertArrayNotHasKey('host.name', self::attributes(self::at($transport->records('/v1/logs', 'resourceLogs'), 0, 'resource')));
+    }
+
     public function testEveryLevelHasItsSeverity(): void
     {
         $transport = new RecordingTransport();

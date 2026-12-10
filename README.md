@@ -174,7 +174,7 @@ Queries and HTTP calls are not turned into spans when the request is not sampled
 | `maxBreadcrumbs`, `maxErrorsPerMinute`, `maxEventsPerMinute` | | `100`, `100`, `6000` |
 | `dedupe`, `attachStacktrace`, `contextLines` | | `true`, `false`, `5` |
 | `gzip`, `autoFlush`, `transport` | | `true`, `true`, cURL |
-| `serverName`, `projectRoot` | | the host name; the Composer project |
+| `serverName`, `projectRoot` | | none, so no host name is sent; the Composer project |
 
 `debug: true` (or `TASALIO_DEBUG=1`) logs every drop, hold, retry and response code, through `logger` when you give one. In Laravel, `config/tasalio.php` takes the same options in snake_case, and any other under `options`; in Symfony, `tasalio.yaml` does.
 
