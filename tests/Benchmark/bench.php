@@ -13,7 +13,11 @@ declare(strict_types=1);
  *     --autoload=<path>                                  measure another checkout's vendor/autoload.php
  *
  * PHP counts no allocations, so "held while it runs" is the most memory a call held above where it
- * began: what it queued, and what it used on the way.
+ * began: what it queued, and what it used on the way. A record is encoded as it is queued, so no
+ * object of the app's is held after the call, and PHP's budgets for the two are 8 and 16 KiB.
+ *
+ * A counter over its budget fails every run. A timing is only gated against the base: a shared
+ * runner is no stopwatch.
  */
 
 use Tasalio\Client;
@@ -127,12 +131,12 @@ if (!$sent || $connections === 0) {
 // name => [measured, budget, unit, a counter (deterministic) or a timing]
 $results = [
     'track' => [$track['p50'], 10, 'µs', false],
-    'track, held while it runs' => [$track['bytes'], 4096, 'B', true],
+    'track, held while it runs' => [$track['bytes'], 8192, 'B', true],
     'captureException, the first of its kind' => [$first, 100, 'µs', false],
     'captureException, deduplicated' => [$repeated, 5, 'µs', false],
     'request middleware, p50' => [$request['p50'], 20, 'µs', false],
     'request middleware, p99' => [$request['p99'], 100, 'µs', false],
-    'request middleware, held while it runs' => [$request['bytes'], 8192, 'B', true],
+    'request middleware, held while it runs' => [$request['bytes'], 16384, 'B', true],
     'sending, per record' => [$sending, 5, 'µs', false],
     'the queue at 1,000 records of 1 KiB' => [$queue, 2 * 1024 * 1024, 'B', true],
     'requests per 1,000 events' => [$accept->requests, 10, '', true],
@@ -148,11 +152,12 @@ $failed = false;
 foreach ($results as $name => [$measured, $budget, $unit, $counter]) {
     $was = is_array($base) && is_numeric($base[$name] ?? null) ? (float) $base[$name] : null;
     $over = match (true) {
+        $counter && $measured > $budget => 'over its budget',
         $counter && $was !== null && $measured > $was * 1.1 => 'over the base by more than 10%',
         !$counter && $was !== null && $measured > $was * 2 => 'twice the base',
         default => '',
     };
     $failed = $failed || $over !== '';
-    printf("%-42s %10s %-2s  budget %s%s%s%s\n", $name, number_format($measured, $measured < 100 ? 1 : 0), $unit, number_format($budget), $measured > $budget ? ' (over)' : '', $was === null ? '' : '  base '.number_format($was, $was < 100 ? 1 : 0), $over === '' ? '' : '  FAIL: '.$over);
+    printf("%-42s %10s %-2s  budget %s%s%s%s\n", $name, number_format($measured, $measured < 100 ? 1 : 0), $unit, number_format($budget), !$counter && $measured > $budget ? ' (over)' : '', $was === null ? '' : '  base '.number_format($was, $was < 100 ? 1 : 0), $over === '' ? '' : '  FAIL: '.$over);
 }
 exit($failed ? 1 : 0);

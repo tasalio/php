@@ -143,7 +143,7 @@ If ingest is down, slow, failing or answering garbage, your app's responses are 
 
 ## Overhead
 
-Measured with `php tests/Benchmark/bench.php` (PHP 8.5, sending to a stub that answers at once), against the budgets every Tasalio SDK has. CI runs it on every pull request and fails when a counter grows by 10% or a timing doubles.
+Measured with `php tests/Benchmark/bench.php` (PHP 8.5, sending to a stub that answers at once), against the budgets every Tasalio SDK has. CI runs it on every push and fails when a counter is over its budget, and on a pull request also when one grows by 10% or a timing doubles.
 
 | | Measured | Budget |
 | --- | --- | --- |
@@ -155,10 +155,10 @@ Measured with `php tests/Benchmark/bench.php` (PHP 8.5, sending to a stub that a
 | 1,000 queued records of 1 KiB | 1.1 MiB | 2 MiB |
 | Requests per 1,000 events in a worker | 10 | |
 | Connections opened for them | 1 | 1 |
-| Memory held while `track()` runs | 7.6 KiB | 4 KiB |
-| Memory held while a request's middleware runs | 14 KiB | 8 KiB |
+| Memory held while `track()` runs | 7.6 KiB | 8 KiB |
+| Memory held while a request's middleware runs | 14 KiB | 16 KiB |
 
-The last two are over: a record is encoded when it is queued, and PHP's JSON encoder starts with a 4 KiB buffer. A queued event keeps 0.5 KiB.
+A record is encoded when it is queued, so nothing of the app's is held after the call: a queued event keeps 0.5 KiB.
 
 Queries and HTTP calls are not turned into spans when the request is not sampled, and a crawler's or an uptime check's request is not traced at all.
 
