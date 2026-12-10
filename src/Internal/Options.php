@@ -21,7 +21,7 @@ final class Options
     private const RELEASE_ENV = [
         'TASALIO_RELEASE',
         'VERCEL_GIT_COMMIT_SHA', 'CF_PAGES_COMMIT_SHA', 'RENDER_GIT_COMMIT', 'RAILWAY_GIT_COMMIT_SHA', 'HEROKU_SLUG_COMMIT', 'HEROKU_BUILD_COMMIT',
-        'SOURCE_VERSION', 'FORGE_DEPLOY_COMMIT', 'LARAVEL_CLOUD_DEPLOY_UUID', 'VAPOR_COMMIT_HASH',
+        'SOURCE_VERSION', 'KAMAL_VERSION', 'FORGE_DEPLOY_COMMIT', 'LARAVEL_CLOUD_DEPLOY_UUID', 'VAPOR_COMMIT_HASH',
         'GITHUB_PR_HEAD_SHA', 'GITHUB_SHA', 'CI_MERGE_REQUEST_SOURCE_BRANCH_SHA', 'CI_COMMIT_SHA', 'BITBUCKET_COMMIT', 'CIRCLE_SHA1',
         'BUILD_SOURCEVERSION', 'CODEBUILD_RESOLVED_SOURCE_VERSION', 'AWS_COMMIT_ID', 'BUILDKITE_COMMIT', 'DRONE_COMMIT_SHA', 'SEMAPHORE_GIT_SHA',
         'CIRRUS_CHANGE_IN_REPO', 'CM_COMMIT', 'GIT_CLONE_COMMIT_HASH', 'TRAVIS_PULL_REQUEST_SHA', 'COMMIT_REF',
@@ -97,6 +97,8 @@ final class Options
         public readonly ?int $logLevel,
         public readonly int $maxLogsPerSecond,
         public readonly bool $heartbeats,
+        /** `heartbeats: 'all'`: scheduler hooks check in every scheduled job, not only the ones given a handle */
+        public readonly bool $everyScheduledJob,
         public readonly array $tracePropagationTargets,
         public readonly bool $attachStacktrace,
         public readonly string $projectRoot,
@@ -261,6 +263,9 @@ final class Options
         }
 
         $environmentName = $text('environment', 'TASALIO_ENVIRONMENT') ?: 'production';
+        $deployed = !\in_array(strtolower($environmentName), self::LOCAL_ENVIRONMENTS, true);
+        $heartbeats = $options['heartbeats'] ?? null;
+        $everyScheduledJob = strtolower(trim(\is_string($heartbeats) ? $heartbeats : ($heartbeats === null ? $read('TASALIO_HEARTBEATS') : ''))) === 'all';
         $redactedKeys = [];
         foreach ($strings('redactedKeys') as $entry) {
             if (preg_match('/^\/.*\/[a-zA-Z]*$/s', $entry) === 1 && !Redactor::isPattern($entry)) {
@@ -336,7 +341,9 @@ final class Options
             requestHeaders: array_map(strtolower(...), $strings('requestHeaders')),
             logLevel: $logLevel === 'off' ? null : LogRecord::SEVERITY[$logLevel],
             maxLogsPerSecond: $clampInt('maxLogsPerSecond', 0, 1_000_000, 1000, 'TASALIO_MAX_LOGS_PER_SECOND'),
-            heartbeats: $bool('heartbeats', !\in_array(strtolower($environmentName), self::LOCAL_ENVIRONMENTS, true), 'TASALIO_HEARTBEATS'),
+            // `all` keeps the default, so development still sends nothing: only an explicit true overrides it.
+            heartbeats: $everyScheduledJob ? $deployed : $bool('heartbeats', $deployed, 'TASALIO_HEARTBEATS'),
+            everyScheduledJob: $everyScheduledJob,
             tracePropagationTargets: $strings('tracePropagationTargets'),
             attachStacktrace: $bool('attachStacktrace', false),
             projectRoot: $text('projectRoot') !== '' ? rtrim($text('projectRoot'), '/\\') : self::projectRoot(),
@@ -408,6 +415,7 @@ final class Options
             logLevel: null,
             maxLogsPerSecond: 0,
             heartbeats: false,
+            everyScheduledJob: false,
             tracePropagationTargets: [],
             attachStacktrace: false,
             projectRoot: '',

@@ -76,7 +76,7 @@ final class SharedHoldTest extends TestCase
     public function testAStoreThatCannotBeReadIsNoHoldAndAHoldEnds(): void
     {
         $hold = new SharedHold('https://in.example', 'tsl_sk_one', $this->directory);
-        $hold->write(['event' => [0.05, 2]]);
+        $hold->write(['event' => [0.05, 2, 0.0]]);
         $file = (glob($this->directory.\DIRECTORY_SEPARATOR.'*') ?: [])[0] ?? '';
         self::assertStringNotContainsString('tsl_sk_one', $file.file_get_contents($file), 'the key is in the file or its name');
         self::assertSame(2, $hold->read()['event'][1] ?? null);
@@ -86,7 +86,7 @@ final class SharedHoldTest extends TestCase
         file_put_contents($file, '{"event": "for ever", "log": [9e99');
         self::assertSame([], $hold->read());
         self::assertSame([], (new SharedHold('https://in.example', 'tsl_sk_one', $this->directory.\DIRECTORY_SEPARATOR.'gone'))->read());
-        (new SharedHold('https://in.example', 'tsl_sk_one', $this->directory.\DIRECTORY_SEPARATOR.'gone'))->write(['event' => [60.0, 1]]);
+        (new SharedHold('https://in.example', 'tsl_sk_one', $this->directory.\DIRECTORY_SEPARATOR.'gone'))->write(['event' => [60.0, 1, 0.0]]);
     }
 
     #[RequiresPhpExtension('apcu')]
@@ -96,7 +96,7 @@ final class SharedHoldTest extends TestCase
         $key = 'tsl_sk_'.bin2hex(random_bytes(6));
         $files = glob(sys_get_temp_dir().\DIRECTORY_SEPARATOR.'tasalio-hold-*');
         $hold = new SharedHold('https://in.example', $key);
-        $hold->write(['event' => [60.0, 3]]);
+        $hold->write(['event' => [60.0, 3, 60.0]]);
 
         self::assertSame(3, (new SharedHold('https://in.example', $key))->read()['event'][1] ?? null);
         self::assertSame([], (new SharedHold('https://in.example', $key.'x'))->read());
@@ -105,14 +105,34 @@ final class SharedHoldTest extends TestCase
         self::assertSame([], (new SharedHold('https://in.example', $key))->read());
     }
 
-    /** One request's worth: a dispatcher that queues an event and flushes. */
-    private function flushOne(RecordingTransport $transport, string $key): bool
+    public function testAnExplicitFlushLiftsTheFloorOfAnUnavailableHostAndNeverAWaitTheServerSet(): void
+    {
+        $unavailable = new RecordingTransport();
+        $unavailable->respond(503);
+        self::assertFalse($this->flushOne($unavailable, 'tsl_sk_one'));
+        $next = new RecordingTransport();
+        self::assertFalse($this->flushOne($next, 'tsl_sk_one'));
+        self::assertSame([], $next->requests, 'the next request sent inside the 10 s floor');
+        $explicit = new RecordingTransport();
+        self::assertTrue($this->flushOne($explicit, 'tsl_sk_one', lift: true));
+        self::assertCount(1, $explicit->requests);
+
+        $told = new RecordingTransport();
+        $told->respond(503, null, ['retry-after' => '30']);
+        self::assertFalse($this->flushOne($told, 'tsl_sk_one'));
+        $explicit = new RecordingTransport();
+        self::assertFalse($this->flushOne($explicit, 'tsl_sk_one', lift: true));
+        self::assertSame([], $explicit->requests, 'an explicit flush sent inside the wait the server asked for');
+    }
+
+    /** One request's worth: a dispatcher that queues an event and flushes, explicitly when $lift. */
+    private function flushOne(RecordingTransport $transport, string $key, bool $lift = false): bool
     {
         $logger = new Logger(static function (): void {});
         $options = Options::resolve(['key' => $key, 'host' => 'https://in.example', 'transport' => $transport, 'gzip' => false], $logger);
         $dispatcher = new Dispatcher($options, $logger, 10, shared: new SharedHold($options->host, $options->key, $this->directory));
         $dispatcher->events->push('event', ['event' => 'seen']);
 
-        return $dispatcher->flush();
+        return $dispatcher->flush(lift: $lift);
     }
 }

@@ -49,7 +49,8 @@ final class ResponsesTest extends TestCase
             $transport = new CurlTransport();
             $host = $this->rawServer($case['fault'], \is_int($case['ms'] ?? null) ? $case['ms'] : 0);
             $started = microtime(true);
-            $seen = $transport->send($host.'/v1/batch', ['Content-Type' => 'application/json'], '{"batch":[]}', self::TIMEOUT_MS)->status;
+            $response = $transport->send($host.'/v1/batch', ['Content-Type' => 'application/json'], '{"batch":[]}', self::TIMEOUT_MS);
+            $seen = $response->status;
             self::assertLessThan(self::TIMEOUT_MS / 1000 + 0.25, microtime(true) - $started, 'the request went past its one deadline');
             if ($case['fault'] === 'close-idle-sockets') {
                 // The retry the row describes is the transport's own: the next request on that connection is answered.
@@ -59,6 +60,8 @@ final class ResponsesTest extends TestCase
                 return;
             }
             self::assertSame(0, $seen, 'a response that never finished is no answer, whatever its status line said');
+            // A timeout or a reset halves the next batch; bytes that are not HTTP are neither.
+            self::assertSame($case['fault'] !== 'garbage', $response->interrupted, 'a timeout or a reset');
         }
 
         $decision = $case['status'] === 0 || isset($case['fault'])

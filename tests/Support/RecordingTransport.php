@@ -33,7 +33,8 @@ final class RecordingTransport implements Transport
             \is_string($body) => $body,
             default => json_encode($body, \JSON_THROW_ON_ERROR),
         };
-        $this->script[] = [new Response($status, array_change_key_case($headers, \CASE_LOWER), $text), $endpoint, $delayMs];
+        // A scripted status 0 is a request that timed out, as the fixtures mean it.
+        $this->script[] = [new Response($status, array_change_key_case($headers, \CASE_LOWER), $text, $status === 0), $endpoint, $delayMs];
     }
 
     public function fail(\Throwable $error): void

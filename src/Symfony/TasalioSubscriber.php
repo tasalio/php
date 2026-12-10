@@ -151,7 +151,7 @@ final class TasalioSubscriber implements EventSubscriberInterface, ResetInterfac
     {
         $this->client->guard(function () use ($event): void {
             $this->client->endRequest($event->getResponse()->getStatusCode());
-            $this->client->flush();
+            $this->client->sendQueued();
         });
     }
 
@@ -264,14 +264,14 @@ final class TasalioSubscriber implements EventSubscriberInterface, ResetInterfac
         $this->client->guard(fn () => $this->finish($event->getMessage(), 'fail', $event->getError()::class.': '.$event->getError()->getMessage()));
     }
 
-    /** The handle the app gave the message's class, or its class name; null when it is not checked in. */
+    /** The handle the app gave the message's class, or its class name; null when it is not checked in, which with `heartbeats: all` none is. */
     private function handle(object $message, bool $subMinute = false): ?string
     {
-        if (!\array_key_exists($message::class, $this->heartbeats)) {
+        if (!\array_key_exists($message::class, $this->heartbeats) && !$this->client->options()->everyScheduledJob) {
             return null;
         }
 
-        return $this->client->handleFor($this->heartbeats[$message::class] ?: substr((string) strrchr('\\'.$message::class, '\\'), 1), $subMinute);
+        return $this->client->handleFor(($this->heartbeats[$message::class] ?? null) ?: substr((string) strrchr('\\'.$message::class, '\\'), 1), $subMinute);
     }
 
     /**
@@ -295,7 +295,7 @@ final class TasalioSubscriber implements EventSubscriberInterface, ResetInterfac
                 $this->endUnit();
             }
             $this->runs = [];
-            $this->client->flush();
+            $this->client->sendQueued();
         });
     }
 
@@ -309,7 +309,7 @@ final class TasalioSubscriber implements EventSubscriberInterface, ResetInterfac
     {
         array_pop($this->units)?->end();
         if ($this->units === []) {
-            $this->client->flush();
+            $this->client->sendQueued();
         }
     }
 }

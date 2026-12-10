@@ -74,6 +74,13 @@ final class PrivacyTest extends TestCase
                 break;
             case 'key':
                 self::assertIsString($in);
+                if (isset($case['framework'])) {
+                    // What the Laravel and Symfony adapters hand over from `$dontFlash` and `password_parameter`.
+                    self::assertContains(Wire::get($case['framework'], 'name'), ['laravel', 'symfony']);
+                    $list = Wire::get($case['framework'], 'list');
+                    self::assertIsArray($list);
+                    $client->redactKeys($list);
+                }
                 $client->track('seen', [$in => 'kept']);
                 $client->flush();
                 self::assertSame($case['filtered'] === true ? '[Filtered]' : 'kept', Wire::get($transport->records('/v1/batch', 'batch'), 0, 'payload', $in));

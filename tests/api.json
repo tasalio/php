@@ -123,8 +123,8 @@
         "send(string $url, array $headers, string $body, int $timeoutMs): Tasalio\\Transport\\Response"
     ],
     "Tasalio\\Transport\\Response": [
-        "__construct(int $status, array $headers = [], string $body = \"\")",
-        "static none(): Tasalio\\Transport\\Response",
+        "__construct(int $status, array $headers = [], string $body = \"\", bool $interrupted = false)",
+        "static none(bool $interrupted = false): Tasalio\\Transport\\Response",
         "header(string $name): ?string"
     ],
     "Tasalio\\Transport\\Transport": [

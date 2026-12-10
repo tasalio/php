@@ -1151,11 +1151,31 @@ final class Client
      * call started was accepted by the server; false while any of it is held, retrying, or was refused,
      * or when the time ran out. What was not sent stays queued. Safe to call again later.
      *
+     * What only the SDK's own backoff holds is tried again at once; a wait the server asked for, a
+     * monthly cap, and a host that answered with someone else's page still hold.
+     *
      * @param int|null $timeoutMs
      */
     public function flush(mixed $timeoutMs = null): bool
     {
-        return $this->guarded(function () use ($timeoutMs): bool {
+        return $this->flushing($timeoutMs, true);
+    }
+
+    /**
+     * Send what is queued, as the SDK does by itself at the end of a request, a job or a worker's loop:
+     * unlike {@see flush()}, what the local backoff holds stays held, so a host that is down costs no
+     * request a timeout of its own.
+     *
+     * @internal for framework integrations
+     */
+    public function sendQueued(): bool
+    {
+        return $this->flushing(null, false);
+    }
+
+    private function flushing(mixed $timeoutMs, bool $lift): bool
+    {
+        return $this->guarded(function () use ($timeoutMs, $lift): bool {
             if ($this->o->inert !== null) {
                 return true;
             }
@@ -1168,7 +1188,7 @@ final class Client
             $this->forked();
             $this->lastFlush = $this->o->clock->now();
 
-            return $this->send($this->deadline($timeoutMs));
+            return $this->send($this->deadline($timeoutMs), $lift);
         }, false);
     }
 
@@ -1208,14 +1228,14 @@ final class Client
     }
 
     /** Records first, errors ahead of the rest, then the check-ins in the order they were made. */
-    private function send(float $deadline): bool
+    private function send(float $deadline, bool $lift = false): bool
     {
         // Called from a hook, the logger or the transport, the SDK never re-enters its own sender.
         if ($this->inHook || $this->logger->isEmitting() || $this->dispatcher->isSending()) {
             return false;
         }
         $this->beat();
-        $records = $this->dispatcher->flush($deadline);
+        $records = $this->dispatcher->flush($deadline, $lift);
 
         return $this->pings->flush($deadline) && $records;
     }
@@ -1694,6 +1714,8 @@ final class Client
 
             return false;
         }
+        // No timer: a started heartbeat that is due pings when the client is next used.
+        $this->beat();
 
         return true;
     }

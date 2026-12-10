@@ -379,7 +379,7 @@ final class LogsTest extends TestCase
 
         $started = microtime(true);
         self::assertFalse($client->flush());
-        self::assertFalse($client->flush());
+        self::assertFalse($client->sendQueued());
         self::assertFalse($client->close());
         self::assertLessThan(0.5, microtime(true) - $started);
         self::assertSame(1, $transport->attempts);

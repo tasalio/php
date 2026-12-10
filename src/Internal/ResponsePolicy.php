@@ -28,7 +28,7 @@ final class ResponsePolicy
      */
     public const MONTHLY_HOLD_SECONDS = 21_600;
 
-    /** What a 503 waits when the server gives no `Retry-After`. */
+    /** What a 503 or a 408 waits at least when no `Retry-After` came with it: a local floor, which an explicit flush lifts. */
     public const UNAVAILABLE_WAIT_SECONDS = 10;
 
     /** The longest a `Retry-After` or `X-RateLimit-Categories` wait is honoured; only a monthly cap holds longer. */
@@ -45,6 +45,11 @@ final class ResponsePolicy
      */
     public static function decide(int $status, mixed $body, int $retryAfter = 0, ?string $rateLimitCategories = null, ?string $contentType = null): Decision
     {
+        // A redirect is a misconfigured host, whatever its body. Nothing sent to it lands where it
+        // should, and following it would hand the body and the key to another location.
+        if ($status >= 300 && $status < 400) {
+            return new Decision(Decision::SHUTDOWN, 0, 'redirect');
+        }
         // Ingest never answers HTML, whatever the status says.
         if ($contentType !== null && stripos($contentType, 'text/html') !== false) {
             return new Decision(Decision::RETRY, self::NOT_INGEST_WAIT_SECONDS, self::NOT_INGEST);
@@ -64,12 +69,6 @@ final class ResponsePolicy
             return new Decision(Decision::DROP, 0, 'ok');
         }
 
-        // A redirect is a misconfigured host. Nothing sent to it lands where it should, and
-        // following it would hand the body and the key to another location.
-        if ($status >= 300 && $status < 400) {
-            return new Decision(Decision::SHUTDOWN, 0, 'redirect');
-        }
-
         if ($status === 400) {
             // Our own compression produced something the server could not inflate. Sending the same
             // batch uncompressed recovers it; dropping it loses data for a bug on our side.
@@ -87,9 +86,10 @@ final class ResponsePolicy
             return new Decision(Decision::SHUTDOWN, 0, $code);
         }
 
-        // A proxy gave up waiting for the body, so nothing was stored.
-        if ($status === 408) {
-            return new Decision(Decision::RETRY, min($retryAfter, self::MAX_WAIT_SECONDS), $code);
+        // THE BATCH WAS NOT STORED. Treating 503 as success loses data. A 408 is a proxy that gave up
+        // waiting for the body: nothing was stored either, and the same link fails the same way a second later.
+        if ($status === 503 || $status === 408) {
+            return new Decision(Decision::RETRY, $retryAfter > 0 ? min($retryAfter, self::MAX_WAIT_SECONDS) : self::UNAVAILABLE_WAIT_SECONDS, $code);
         }
 
         if ($status === 413) {
@@ -112,11 +112,6 @@ final class ResponsePolicy
         // Any other 4xx: the request itself is wrong; the same bytes fail identically.
         if ($status >= 400 && $status < 500) {
             return new Decision(Decision::DROP, 0, $code);
-        }
-
-        // THE BATCH WAS NOT STORED. Treating 503 as success loses data.
-        if ($status === 503) {
-            return new Decision(Decision::RETRY, $retryAfter > 0 ? min($retryAfter, self::MAX_WAIT_SECONDS) : self::UNAVAILABLE_WAIT_SECONDS, $code);
         }
 
         return new Decision(Decision::RETRY, min($retryAfter, self::MAX_WAIT_SECONDS), $code);

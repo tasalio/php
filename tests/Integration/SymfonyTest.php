@@ -255,6 +255,30 @@ final class SymfonyTest extends TestCase
         return array_values(array_map(static fn (array $r): array => $r['body'], array_filter($this->transport->requests, static fn (array $r): bool => $r['path'] === '/v1/check-ins')));
     }
 
+    public function testHeartbeatsAllChecksInEveryScheduledMessageByItsClassName(): void
+    {
+        $transport = new RecordingTransport();
+        $client = new Client(['key' => 'tsl_sk_symfony', 'transport' => $transport, 'autoFlush' => false, 'heartbeats' => 'all', 'logger' => static function (): void {}]);
+        $subscriber = new TasalioSubscriber($client, [], [NightlyReports::class => 'nightly-reports']);
+        $schedule = new class implements ScheduleProviderInterface {
+            public function getSchedule(): Schedule
+            {
+                return new Schedule();
+            }
+        };
+        $at = new \DateTimeImmutable('2026-03-01 03:30');
+        $context = new MessageContext('default', 'a', self::trigger('30 3 * * *'), $at, $at->modify('+1 day'));
+
+        foreach ([new NightlyReports(), new SyncOrders()] as $message) {
+            $subscriber->scheduled(new PreRunEvent($schedule, $context, $message));
+            $subscriber->scheduledDone(new PostRunEvent($schedule, $context, $message, null));
+        }
+        $client->flush();
+
+        $sent = array_column(array_values(array_filter($transport->requests, static fn (array $r): bool => $r['path'] === '/v1/check-ins')), 'body');
+        self::assertSame([['nightly-reports', 'start'], ['nightly-reports', 'ok'], ['syncorders', 'start'], ['syncorders', 'ok']], array_map(static fn (array $c): array => [$c['handle'] ?? null, $c['status'] ?? null], $sent));
+    }
+
     private static function trigger(string $spec): TriggerInterface
     {
         return new class($spec) implements TriggerInterface {

@@ -7,6 +7,7 @@ namespace Tasalio\Tests\Unit;
 use PHPUnit\Framework\TestCase;
 use Tasalio\Client;
 use Tasalio\Internal\ExceptionBuilder;
+use Tasalio\Tests\Support\FakeClock;
 use Tasalio\Tests\Support\RecordingTransport;
 use Tasalio\Tests\Support\StallingTransport;
 use Tasalio\Tests\Support\Wire;
@@ -337,5 +338,23 @@ final class ClientTest extends TestCase
             self::assertSame('s-1', Wire::attribute($record, 'session.id'));
             self::assertSame('[Filtered]', Wire::attribute($record, 'session_token'));
         }
+    }
+
+    public function testAStartedHeartbeatPingsWhenTheClientIsNextUsed(): void
+    {
+        $transport = new RecordingTransport();
+        $clock = new FakeClock();
+        $client = $this->client($transport, ['clock' => $clock->clock, 'heartbeats' => true]);
+        $client->startHeartbeat('worker', ['intervalMs' => 30_000]);
+        $client->flush();
+        $clock->ahead += 31;
+        self::assertCount(1, $transport->requests, 'a ping was sent with nothing to send it');
+
+        // The use is the ping's moment, so it goes ahead of the check-in that used the client.
+        $client->checkIn('nightly', 'start');
+        $client->flush();
+
+        $sent = array_column(array_values(array_filter($transport->requests, static fn (array $r): bool => $r['path'] === '/v1/check-ins')), 'body');
+        self::assertSame([['worker', 'ok'], ['worker', 'ok'], ['nightly', 'start']], array_map(static fn (array $b): array => [$b['handle'] ?? null, $b['status'] ?? null], $sent));
     }
 }

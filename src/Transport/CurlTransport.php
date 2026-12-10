@@ -21,6 +21,8 @@ final class CurlTransport implements Transport
     private const CONNECT_TIMEOUT_MS = 2000;
     /** Errors of a kept connection the server closed: nothing came back, or the socket broke. */
     private const STALE = [52, 55, 56];
+    /** The deadline passed, or the connection broke: a timeout or a reset. */
+    private const INTERRUPTED = [28, ...self::STALE];
 
     private ?\CurlHandle $handle = null;
     /** A `CurlSharePersistentHandle` on PHP 8.5 */
@@ -56,7 +58,7 @@ final class CurlTransport implements Transport
             $response = $this->attempt($handle, $url, $headers, $body, $deadline, true);
         }
 
-        return $response ?? Response::none();
+        return $response ?? Response::none(\in_array(curl_errno($handle), self::INTERRUPTED, true));
     }
 
     /**

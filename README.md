@@ -64,7 +64,7 @@ php artisan tasalio:test
 - Every request, queued job, command and scheduled task is a span; queries and `Http::` calls are spans inside it. A job continues the trace and identity of the request that queued it, through Laravel's Context.
 - `Log::…` lines go out with the user and the trace when `tasalio` is in the log stack. `Log::error('…', ['exception' => $e])` is also reported as an error, once.
 - Livewire updates are named after their component and method.
-- `->tasalioMonitor()` on a scheduled task checks each run in to a heartbeat named after the task (or `->tasalioMonitor('nightly-reports')`), created from the task's own schedule and time zone. A failed run sends its exit code and the end of its output.
+- `->tasalioMonitor()` on a scheduled task checks each run in to a heartbeat named after the task (or `->tasalioMonitor('nightly-reports')`), created from the task's own schedule and time zone. A failed run sends its exit code and the end of its output. `TASALIO_HEARTBEATS=all` checks in every scheduled task, each named after itself.
 - `$dontFlash` names on the exception handler are redacted keys.
 - Laravel Boost picks up the guideline and skill in `resources/boost`.
 
@@ -96,7 +96,7 @@ tasalio:
 - Kernel and console exceptions are reported (4xx HTTP exceptions are not), with the user from the security token, read when the error happens.
 - Every request, command and Messenger message is a span; `HttpClient` calls and DBAL 4 queries are spans inside it. A message carries the trace and identity of whoever dispatched it on a `TasalioStamp`.
 - Monolog sends to Tasalio through the `tasalio.monolog_handler` service, added to Monolog's handlers on its own (`log_level: false` turns that off).
-- `heartbeats: { App\Message\SendReports: nightly-reports }` checks each Scheduler run of that message in to that heartbeat, created from the trigger's schedule. `~` names it after the class.
+- `heartbeats: { App\Message\SendReports: nightly-reports }` checks each Scheduler run of that message in to that heartbeat, created from the trigger's schedule. `~` names it after the class. `TASALIO_HEARTBEATS=all` checks in every Scheduler message, by its class name.
 - The form login's `password_parameter` is a redacted key.
 
 ```php
@@ -118,13 +118,13 @@ $tasalio->logger()->info('cart loaded', ['items' => 3]);
 $tasalio->withHeartbeat('nightly-sync', fn () => sync(), ['monitor' => ['schedule' => '0 3 * * *']]);
 ```
 
-Nothing is sent while a web request runs: what was captured goes out after the response, from the framework's terminate step or at shutdown after `fastcgi_finish_request()`. CLI scripts and workers send once `flushAt` records or `flushIntervalMs` have built up. `flush()` sends now; `close()` sends and stops. Both are bounded by `shutdownTimeoutMs`.
+Nothing is sent while a web request runs: what was captured goes out after the response, from the framework's terminate step or at shutdown after `fastcgi_finish_request()`. CLI scripts and workers send once `flushAt` records or `flushIntervalMs` have built up. `flush()` sends now, and tries again at once what the SDK's own backoff holds back, though never inside a wait the server asked for; `close()` sends and stops. Both are bounded by `shutdownTimeoutMs`.
 
 Sign-out: call `$tasalio->reset()` so the next events are not the previous user's. Each request and job already starts with a fresh scope.
 
 ### Heartbeats
 
-`checkIn('nightly-sync', 'start' | 'ok' | 'fail' | $exitCode, ['runId' => …, 'output' => …, 'monitor' => […]])` checks a job in by its heartbeat's handle; `monitor` (`schedule` or `interval_seconds`, `timezone`, `grace`, `name`) creates or updates the heartbeat. `withHeartbeat()` sends the start, runs the job and sends how it ended. `startHeartbeat('worker')` is for a process that runs for good: it checks in now and every minute while the client is used, and `tick()` ties that to your loop. Check-ins need the secret key, are queued and sent with the next flush in the order they were made, and never make the job wait or throw into it. Nothing is checked in from `development`, `dev`, `local`, `test` or `testing` unless `heartbeats` is `true`. A 32-character token from before handles still works.
+`checkIn('nightly-sync', 'start' | 'ok' | 'fail' | $exitCode, ['runId' => …, 'output' => …, 'monitor' => […]])` checks a job in by its heartbeat's handle; `monitor` (`schedule` or `interval_seconds`, `timezone`, `grace`, `name`) creates or updates the heartbeat. `withHeartbeat()` sends the start, runs the job and sends how it ended. `startHeartbeat('worker')` is for a process that runs for good: it checks in now and every minute while the client is used, and `tick()` ties that to your loop. Check-ins need the secret key, are queued and sent with the next flush in the order they were made, and never make the job wait or throw into it. Nothing is checked in from `development`, `dev`, `local`, `test` or `testing` unless `heartbeats` is `true`. Scheduler hooks check in the tasks you name; `heartbeats: 'all'` checks in every scheduled task. A 32-character token from before handles still works.
 
 Consent belongs to the browser SDK, which never sets its cookies without it. On the server, `enabled: false` or `events: false` turns sending off.
 
@@ -176,7 +176,7 @@ Queries and HTTP calls are not turned into spans when the request is not sampled
 | `errorSampleRate`, `eventSampleRate` | | `1.0` |
 | `tracesSampleRate` | `TASALIO_TRACES_SAMPLE_RATE` | `1.0` |
 | `tracePropagationTargets` | | none: outgoing requests carry no headers |
-| `flushAt`, `flushIntervalMs`, `maxBatchSize` | | `100`, `5000`, `1000` records a request; halved after a timeout |
+| `flushAt`, `flushIntervalMs`, `maxBatchSize` | | `100`, `5000`, `1000` records a request; halved after a timeout or a reset |
 | `maxQueueSize`, `maxQueueBytes` | | `10000` records a queue (errors `200`), `16777216` bytes over all; the oldest spans go first, then logs, events, errors |
 | `requestTimeoutMs`, `shutdownTimeoutMs` | | `10000` for one request, all of it; `2000` for a whole flush. Connecting gets 2 s at most |
 | `handleSignals` | `TASALIO_HANDLE_SIGNALS` | `true`: flush on `SIGTERM` and `SIGINT` in CLI processes |
@@ -188,7 +188,7 @@ Queries and HTTP calls are not turned into spans when the request is not sampled
 | `requestHeaders` | | none: header names to send besides the safe ones |
 | `ignoreErrors` | | none |
 | `logLevel`, `maxLogsPerSecond` | `TASALIO_LOG_LEVEL`, `TASALIO_MAX_LOGS_PER_SECOND` | `info` (`off` sends none), `1000` |
-| `heartbeats` | `TASALIO_HEARTBEATS` | `true`; `false` in `development`, `dev`, `local`, `test` and `testing` |
+| `heartbeats` | `TASALIO_HEARTBEATS` | `true`; `false` in `development`, `dev`, `local`, `test` and `testing`. `'all'` also checks in every scheduled task |
 | `beforeSend`, `beforeTrack`, `beforeBreadcrumb`, `beforeSendLog`, `beforeSendSpan` | | none |
 | `userResolver` | | set by the Laravel and Symfony integrations |
 | `debug`, `logger` | `TASALIO_DEBUG` | off; a PSR-3 logger or a callable |

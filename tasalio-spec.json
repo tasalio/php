@@ -3,6 +3,11 @@
   "spec": "1.5.0",
   "lib": "tasalio-php",
   "runtimes": ["server"],
-  "capabilities": ["common", "server", "otlp", "heartbeats"],
-  "skipped": {}
+  "capabilities": ["common", "server", "otlp", "heartbeats", "scheduler"],
+  "skipped": {
+    "a framework proxy is sent as its type name": "PHP frameworks have no context-local proxy: Laravel's facades are static classes, and request() returns the request itself",
+    "key: a Rails filter_parameters string matches as a substring": "no Rails adapter in a PHP SDK",
+    "key: a Rails filter_parameters Regexp is a pattern": "no Rails adapter in a PHP SDK",
+    "key: Django's sensitive_post_parameters are words of the key list": "no Django adapter in a PHP SDK"
+  }
 }

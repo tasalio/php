@@ -36,14 +36,23 @@ final class SpecFile
      */
     public static function capabilities(): array
     {
-        $manifest = json_decode((string) file_get_contents(__DIR__.'/../../tasalio-spec.json'), true, 16, \JSON_THROW_ON_ERROR);
-        $declared = \is_array($manifest) ? ($manifest['capabilities'] ?? null) : null;
+        $declared = self::manifest()['capabilities'] ?? null;
 
         return \is_array($declared) ? array_values(array_filter($declared, is_string(...))) : [];
     }
 
     /**
-     * The fixture's cases this SDK's capabilities cover, keyed by name so PHPUnit reports each one by what it checks.
+     * @return array<mixed>
+     */
+    private static function manifest(): array
+    {
+        $manifest = json_decode((string) file_get_contents(__DIR__.'/../../tasalio-spec.json'), true, 16, \JSON_THROW_ON_ERROR);
+
+        return \is_array($manifest) ? $manifest : [];
+    }
+
+    /**
+     * The fixture's cases this SDK's capabilities cover and `tasalio-spec.json` does not skip, keyed by name so PHPUnit reports each one by what it checks.
      *
      * @return array<string, array{0: array<string, mixed>}>
      */
@@ -51,6 +60,7 @@ final class SpecFile
     {
         $out = [];
         $capabilities = self::capabilities();
+        $skipped = self::manifest()['skipped'] ?? [];
         $cases = self::load($name)[$key] ?? [];
         if (!\is_array($cases)) {
             return $out;
@@ -64,6 +74,9 @@ final class SpecFile
             }
             /** @var array<string, mixed> $case */
             $label = \is_string($case['name'] ?? null) ? $case['name'] : (string) $i;
+            if (\is_array($skipped) && isset($skipped[$label])) {
+                continue;
+            }
             $out[$label] = [$case];
         }
 

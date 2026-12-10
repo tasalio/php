@@ -9,7 +9,8 @@ return [
     // Off in the testing environment unless set.
     'enabled' => env('TASALIO_ENABLED'),
 
-    // Scheduled tasks with ->tasalioMonitor() check in. Off in the local and testing environments unless set.
+    // Scheduled tasks with ->tasalioMonitor() check in; 'all' checks in every scheduled task. Off in the
+    // local and testing environments unless set to true.
     'heartbeats' => env('TASALIO_HEARTBEATS'),
 
     'environment' => env('TASALIO_ENVIRONMENT'),

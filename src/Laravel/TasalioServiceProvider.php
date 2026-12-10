@@ -12,6 +12,7 @@ use Illuminate\Console\Events\ScheduledTaskFailed;
 use Illuminate\Console\Events\ScheduledTaskFinished;
 use Illuminate\Console\Events\ScheduledTaskStarting;
 use Illuminate\Console\Scheduling\Event as ScheduledEvent;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Auth\Factory as Auth;
 use Illuminate\Contracts\Config\Repository as Config;
@@ -124,14 +125,14 @@ final class TasalioServiceProvider extends ServiceProvider
         }
         // After the response, the terminating callbacks and defer(): what they capture goes out too.
         if (method_exists($kernel, 'whenRequestLifecycleIsLongerThan')) {
-            $kernel->whenRequestLifecycleIsLongerThan(-\INF, fn () => $this->client->flush());
+            $kernel->whenRequestLifecycleIsLongerThan(-\INF, fn () => $this->client->sendQueued());
         }
         // Octane ticks and tasks run between requests, in the same worker.
         foreach (['TaskReceived', 'TickReceived'] as $name) {
             $listen('Laravel\Octane\Events\\'.$name, fn () => $this->client->enterScope());
         }
         foreach (['TaskTerminated', 'TickTerminated', 'WorkerStopping'] as $name) {
-            $listen('Laravel\Octane\Events\\'.$name, fn () => $this->client->flush());
+            $listen('Laravel\Octane\Events\\'.$name, fn () => $this->client->sendQueued());
         }
 
         if ($on('queue')) {
@@ -182,7 +183,11 @@ final class TasalioServiceProvider extends ServiceProvider
             'host' => $get('host'),
             'enabled' => $enabled === null || $enabled === '' ? $config->get('app.env') !== 'testing' : filter_var($enabled, \FILTER_VALIDATE_BOOL),
             'environment' => $get('environment') ?? $config->get('app.env'),
-            'heartbeats' => \in_array($get('heartbeats'), [null, ''], true) ? null : filter_var($get('heartbeats'), \FILTER_VALIDATE_BOOL),
+            'heartbeats' => match (true) {
+                \in_array($get('heartbeats'), [null, ''], true) => null,
+                \is_string($get('heartbeats')) && strtolower(trim($get('heartbeats'))) === 'all' => 'all',
+                default => filter_var($get('heartbeats'), \FILTER_VALIDATE_BOOL),
+            },
             'release' => $get('release'),
             'service' => $get('service') ?? $config->get('app.name'),
             'proxy' => $get('proxy'),
@@ -239,7 +244,7 @@ final class TasalioServiceProvider extends ServiceProvider
         }
         array_pop($this->units)['span']->end();
         if ($this->units === [] && $this->client->scope()->root()?->isEnded() !== false) {
-            $this->client->flush();
+            $this->client->sendQueued();
         }
     }
 
@@ -271,8 +276,8 @@ final class TasalioServiceProvider extends ServiceProvider
             $this->endJob();
         });
         $listen(JobProcessed::class, fn () => $this->endJob());
-        $listen(Looping::class, fn () => $this->client->flush());
-        $listen(WorkerStopping::class, fn () => $this->client->flush());
+        $listen(Looping::class, fn () => $this->client->sendQueued());
+        $listen(WorkerStopping::class, fn () => $this->client->sendQueued());
     }
 
     private function endJob(): void
@@ -374,15 +379,20 @@ final class TasalioServiceProvider extends ServiceProvider
      * Scheduled tasks are units of their own, and `->tasalioMonitor()` on a task checks each run in to
      * the heartbeat of that handle, which the start creates or updates from the task's own schedule.
      * Without a handle it is the task's name. `$monitor` adds to what is sent: `name`, `grace`.
+     * With `heartbeats` set to `all`, every task checks in as if it had `->tasalioMonitor()`, from
+     * every schedule command, so a background task's `schedule:finish` sends its end too.
      *
      * @param \Closure(string, \Closure): void $listen
      */
     private function monitorSchedule(\Closure $listen): void
     {
         $client = $this->client;
-        ScheduledEvent::macro('tasalioMonitor', function (?string $handle = null, array $monitor = []) use ($client): ScheduledEvent {
+        /** @var \WeakMap<ScheduledEvent, true> $monitored */
+        $monitored = new \WeakMap();
+        ScheduledEvent::macro('tasalioMonitor', function (?string $handle = null, array $monitor = []) use ($client, $monitored): ScheduledEvent {
             /** @var ScheduledEvent $this */
             $event = $this;
+            $monitored[$event] = true;
             $run = '';
             $began = 0;
             // Read when the task runs: what follows `->tasalioMonitor()` in the chain still counts.
@@ -424,6 +434,16 @@ final class TasalioServiceProvider extends ServiceProvider
                         'output' => $output === false ? '' : $output,
                     ] + ($began > 0 ? ['durationMs' => (hrtime(true) - $began) / 1e6] : []));
                 });
+        });
+        $listen(CommandStarting::class, function (CommandStarting $event) use ($monitored): void {
+            if (!$this->client->options()->everyScheduledJob || !str_starts_with((string) $event->command, 'schedule:')) {
+                return;
+            }
+            foreach ($this->app->make(Schedule::class)->events() as $task) {
+                if (!isset($monitored[$task])) {
+                    $task->tasalioMonitor(); // @phpstan-ignore method.notFound (the macro above)
+                }
+            }
         });
         $listen(ScheduledTaskStarting::class, function (ScheduledTaskStarting $event): void {
             $this->startUnit('task', $event->task->description ?: $event->task->getSummaryForDisplay(), Span::INTERNAL);

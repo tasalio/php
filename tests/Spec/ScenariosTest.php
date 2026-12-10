@@ -4,11 +4,28 @@ declare(strict_types=1);
 
 namespace Tasalio\Tests\Spec;
 
+use Cron\CronExpression;
+use Illuminate\Config\Repository;
+use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Container\Container;
+use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
+use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Bootstrap\HandleExceptions;
+use Illuminate\Foundation\Bootstrap\RegisterProviders;
+use Illuminate\Support\Facades\Date;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Scheduler\Event\PostRunEvent;
+use Symfony\Component\Scheduler\Event\PreRunEvent;
+use Symfony\Component\Scheduler\Generator\MessageContext;
+use Symfony\Component\Scheduler\Schedule as SymfonySchedule;
+use Symfony\Component\Scheduler\ScheduleProviderInterface;
+use Symfony\Component\Scheduler\Trigger\PeriodicalTrigger;
 use Tasalio\Client;
 use Tasalio\Heartbeat;
+use Tasalio\Laravel\TasalioServiceProvider;
 use Tasalio\Span;
+use Tasalio\Symfony\TasalioSubscriber;
 use Tasalio\Tests\Support\FakeClock;
 use Tasalio\Tests\Support\RecordingTransport;
 use Tasalio\Tests\Support\Wire;
@@ -20,14 +37,21 @@ use Tasalio\Transport\Transport;
  * capability `tasalio-spec.json` declares, run against the public API with a recording transport.
  * Only what reaches the wire is asserted.
  *
- * Time is the test's: `advance` moves the client's clock a second at a time and flushes after each,
- * as a worker's loop does, because PHP has no timer and a heartbeat that is due goes when the client
- * next runs. A `delayMs` answer is counted and not slept, and a `withinMs` step fails when it waited
+ * Time is the test's: `advance` moves the client's clock a second at a time and sends what is due
+ * after each, as a worker's loop does (Laravel's `Looping`), because PHP has no timer and what is due
+ * goes when the client next runs. That send is the SDK's own, so the local backoff holds through it,
+ * where an explicit `flush` step lifts it. A `delayMs` answer is counted and not slept, and a `withinMs` step fails when it waited
  * for one. A flush is given ten seconds, so a check-in's three attempts, a second and then two apart,
  * fit in the one flush that ends a heartbeat scenario. A scenario with a `signal` or `crash` step ends its process, so it runs in one.
  *
  * Concurrency is Fibers: each `parallel` branch runs in its own, and `yield` suspends it, so
  * branches interleave in a fixed order the way the fixture describes.
+ *
+ * A `scheduledJob` runs through the scheduler integration that has that kind of schedule: a cron
+ * string through Laravel's, by `schedule:run` at a minute the task is due, its client the one the
+ * service provider made from the scenario's options; an interval through Symfony Scheduler's, whose
+ * `PeriodicalTrigger` is one, since Laravel has none of a minute or more. A Symfony job is a message,
+ * named by its class, so the job's name is Laravel's alone.
  */
 final class ScenariosTest extends TestCase
 {
@@ -48,6 +72,7 @@ final class ScenariosTest extends TestCase
 
     private FakeClock $clock;
     private RecordingTransport $transport;
+    private ?Application $laravel = null;
     private ?Heartbeat $heartbeat = null;
 
     /**
@@ -114,8 +139,10 @@ final class ScenariosTest extends TestCase
             } else {
                 /** @var \ArrayObject<string, Client> $clients */
                 $clients = new \ArrayObject();
+                $cron = array_filter($steps, static fn (array $step): bool => ($step['do'] ?? null) === 'scheduledJob' && \is_string(self::list([$step['args'] ?? null])[0][1] ?? null));
                 foreach ($names as $name) {
-                    $clients[$name] = new Client($this->options($scenario, $name, $transport, $clients));
+                    $options = $this->options($scenario, $name, $transport, $clients);
+                    $clients[$name] = $cron === [] ? new Client($options) : $this->laravel($options);
                 }
                 $this->closing = [];
                 $this->runSteps($clients->getArrayCopy(), $names[0], $steps);
@@ -123,6 +150,12 @@ final class ScenariosTest extends TestCase
         } finally {
             foreach (array_keys($env) as $variable) {
                 putenv((string) $variable);
+            }
+            if ($this->laravel !== null) {
+                $this->laravel->flush();
+                $this->laravel = null;
+                Container::setInstance(null);
+                HandleExceptions::flushState($this);
             }
         }
 
@@ -247,6 +280,13 @@ final class ScenariosTest extends TestCase
             $secret = str_replace('$key', self::keyFor($names[0]), $secret);
             foreach ($transport->requests as $request) {
                 self::assertStringNotContainsString($secret, $request['raw'], "\"{$secret}\" was sent to {$request['path']}");
+            }
+        }
+        foreach (\is_array($expect['bodies'] ?? null) ? $expect['bodies'] : [] as $endpoint => $match) {
+            $bodies = array_column(array_filter($transport->requests, static fn (array $r): bool => $r['path'] === (string) $endpoint), 'body');
+            self::assertNotSame([], $bodies, "no request to {$endpoint}");
+            foreach ($bodies as $body) {
+                self::assertTrue($this->wireMatches($match, $body), "a body sent to {$endpoint}: ".json_encode($body));
             }
         }
         foreach (\is_array($expect['itemCount'] ?? null) ? $expect['itemCount'] : [] as $endpoint => $count) {
@@ -451,9 +491,14 @@ final class ScenariosTest extends TestCase
             for ($left = (\is_int($args[0] ?? null) ? $args[0] : 0) / 1000; $left > 0; --$left) {
                 $this->clock->ahead += min(1.0, $left);
                 foreach ($clients as $each) {
-                    $each->flush();
+                    $each->sendQueued();
                 }
             }
+
+            return null;
+        }
+        if ($do === 'scheduledJob') {
+            $this->scheduledJob($client, \is_string($args[0] ?? null) ? $args[0] : '', $args[1] ?? null, \is_string($args[2] ?? null) ? $args[2] : null, $nested);
 
             return null;
         }
@@ -552,6 +597,68 @@ final class ScenariosTest extends TestCase
         }
 
         return null;
+    }
+
+    /**
+     * A Laravel application with the integration on, and its client.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function laravel(array $options): Client
+    {
+        $base = sys_get_temp_dir().'/tasalio-scenario-laravel-'.getmypid();
+        foreach (['bootstrap/cache', 'storage/framework/cache', 'storage/logs'] as $dir) {
+            @mkdir($base.'/'.$dir, 0o777, true);
+        }
+        $app = $this->laravel = Application::configure($base)->withExceptions()->withProviders([TasalioServiceProvider::class])->create();
+        // `heartbeats` the way an app sets it: config/tasalio.php, from TASALIO_HEARTBEATS.
+        $heartbeats = $options['heartbeats'] ?? null;
+        unset($options['heartbeats']);
+        $app->beforeBootstrapping(RegisterProviders::class, static function (Application $app) use ($options, $heartbeats): void {
+            $app->make(Repository::class)->set('tasalio', ['enabled' => true, 'heartbeats' => $heartbeats, 'options' => $options]);
+            $app->make(Repository::class)->set('cache.default', 'array');
+            $app->make(Repository::class)->set('logging.default', 'null');
+        });
+        $app->make(ConsoleKernel::class)->bootstrap();
+
+        return $app->make(Client::class);
+    }
+
+    /**
+     * @param \Closure(): ?Returned $body
+     */
+    private function scheduledJob(Client $client, string $name, mixed $schedule, ?string $handle, \Closure $body): void
+    {
+        if (\is_string($schedule)) {
+            self::assertNotNull($this->laravel);
+            $task = $this->laravel->make(Schedule::class)->call(static fn () => $body())->name($name)->cron($schedule);
+            if ($handle !== null) {
+                $task->tasalioMonitor($handle); // @phpstan-ignore method.notFound (a macro)
+            }
+            Date::setTestNow((new CronExpression($schedule))->getNextRunDate());
+            try {
+                $this->laravel->make(ConsoleKernel::class)->call('schedule:run');
+            } finally {
+                Date::setTestNow();
+            }
+
+            return;
+        }
+        $every = Wire::get($schedule, 'every');
+        self::assertIsInt($every);
+        $provider = new class implements ScheduleProviderInterface {
+            public function getSchedule(): SymfonySchedule
+            {
+                return new SymfonySchedule();
+            }
+        };
+        $subscriber = new TasalioSubscriber($client, [], $handle === null ? [] : [ScheduledJob::class => $handle]);
+        $at = new \DateTimeImmutable();
+        $context = new MessageContext('default', $name, new PeriodicalTrigger($every), $at, $at->modify("+{$every} seconds"));
+        $message = new ScheduledJob();
+        $subscriber->scheduled(new PreRunEvent($provider, $context, $message));
+        $body();
+        $subscriber->scheduledDone(new PostRunEvent($provider, $context, $message, null));
     }
 
     /**
@@ -694,6 +801,11 @@ final class ScenariosTest extends TestCase
 
         return $out;
     }
+}
+
+/** A Symfony Scheduler message, for a job the scenario runs on an interval. */
+final class ScheduledJob
+{
 }
 
 /** The value a nested `value` step asked the enclosing callback to return. */

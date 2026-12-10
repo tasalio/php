@@ -127,6 +127,19 @@ final class LaravelTest extends TestCase
         self::assertContains('after_response', array_column($this->transport->records('/v1/batch', 'batch'), 'name'));
     }
 
+    public function testTheNextRequestDoesNotSendInsideTheFloorAnUnavailableHostSet(): void
+    {
+        $batches = fn (): int => \count(array_filter($this->transport->requests, static fn (array $r): bool => $r['path'] === '/v1/batch'));
+        $this->transport->respond(503, null, [], '/v1/batch');
+        $this->get('/orders/1');
+        self::assertSame(1, $batches());
+
+        $this->get('/orders/2');
+        self::assertSame(1, $batches(), 'the end of a request lifted the 10 s floor');
+
+        self::assertTrue($this->app->make(Client::class)->flush(), 'an explicit flush did not try again at once');
+    }
+
     public function testARequestSendsItsRouteSafeHeadersAndReducedUrls(): void
     {
         $kernel = $this->app->make(Kernel::class);

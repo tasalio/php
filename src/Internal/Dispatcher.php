@@ -73,7 +73,7 @@ final class Dispatcher
     private bool $billingWarned = false;
     private bool $otlpStopped = false;
     private bool $sending = false;
-    /** Records in one request: halved after a request that got no answer, restored by an accepted one. */
+    /** Records in one request: halved after a timeout or a reset, restored once the server answers with a success or a refusal. */
     private int $batchSize;
     /** @var array{requests: int, bytes_raw: int, bytes_sent: int, queue_high_water: int} what sending cost since the last report */
     private array $overhead = ['requests' => 0, 'bytes_raw' => 0, 'bytes_sent' => 0, 'queue_high_water' => 0];
@@ -166,13 +166,14 @@ final class Dispatcher
 
     /**
      * @param float|null $deadline the clock's seconds after which no further request is started
+     * @param bool       $lift     an explicit flush: what only the local backoff holds is tried again at once
      */
-    public function flush(?float $deadline = null): bool
+    public function flush(?float $deadline = null, bool $lift = false): bool
     {
         $outer = $this->sending;
         $this->sending = true;
         try {
-            return $this->drain($deadline);
+            return $this->drain($deadline, $lift);
         } catch (\Throwable $error) {
             $this->logger->warn('flush failed unexpectedly', ['error' => $error->getMessage()]);
 
@@ -182,13 +183,16 @@ final class Dispatcher
         }
     }
 
-    private function drain(?float $deadline): bool
+    private function drain(?float $deadline, bool $lift): bool
     {
         if ($this->stopped) {
             return false;
         }
-        foreach ($this->shared?->read() ?? [] as $category => [$seconds, $strikes]) {
-            $this->backoff->resume($category, $seconds, $strikes);
+        foreach ($this->shared?->read() ?? [] as $category => [$seconds, $strikes, $kept]) {
+            $this->backoff->resume($category, $seconds, $strikes, $kept);
+        }
+        if ($lift) {
+            $this->backoff->lift();
         }
         $owedErrors = $this->errors->peek();
         $owedEvents = $this->events->peek();
@@ -247,8 +251,7 @@ final class Dispatcher
     private function unanswered(array $held, ?float $deadline): void
     {
         $rest = $this->expired($deadline) ? [...self::ERROR_CATEGORIES, ...self::BATCH_CATEGORIES, ...self::OTLP_CATEGORIES] : self::OTLP_CATEGORIES;
-        $this->hold(array_values(array_diff($rest, $held)), self::UNANSWERED_HOLD_SECONDS);
-        $this->batchSize = max(1, intdiv($this->batchSize, 2));
+        $this->hold(array_values(array_diff($rest, $held)), self::UNANSWERED_HOLD_SECONDS, local: true);
     }
 
     /**
@@ -256,9 +259,9 @@ final class Dispatcher
      *
      * @param list<string> $categories
      */
-    private function hold(array $categories, int $seconds = 0, bool $floor = false): void
+    private function hold(array $categories, int $seconds = 0, bool $floor = false, bool $local = false): void
     {
-        $this->backoff->hold($categories, $seconds, $floor);
+        $this->backoff->hold($categories, $seconds, $floor, $local);
         $this->shared?->write($this->backoff->held($categories));
     }
 
@@ -269,7 +272,6 @@ final class Dispatcher
     {
         $this->backoff->succeeded($categories);
         $this->shared?->clear($categories);
-        $this->batchSize = $this->maxBatchSize;
     }
 
     /**
@@ -349,6 +351,9 @@ final class Dispatcher
                     : ResponsePolicy::decide($delivery['status'], $delivery['body'], $delivery['retryAfter'], $delivery['categories'], $delivery['contentType']);
 
                 $wait = $otlp ? min($decision->wait, self::MAX_OTLP_HOLD_SECONDS) : $decision->wait;
+                if ($decision->action === Decision::DROP || $decision->action === Decision::DEGRADE) {
+                    $this->batchSize = $this->maxBatchSize;
+                }
                 if ($otlp && $delivery['retryAfter'] === 0 && \in_array($delivery['status'], [429, 502, 503, 504], true) && $inline < self::OTLP_INLINE_RETRIES) {
                     // OTLP/HTTP retries these with backoff; a short one fits inside the flush. A
                     // Retry-After the server sent is a hold, kept like any other.
@@ -472,7 +477,7 @@ final class Dispatcher
                         // The first answer that says "not stored" is retried by the next flush; a second
                         // one, a wait the server asked for, or no answer at all backs off.
                         if ($network || $wait > 0 || $attempts > 1) {
-                            $this->hold($categories, $wait, floor: true);
+                            $this->hold($categories, $wait, floor: true, local: $delivery['retryAfter'] === 0);
                         }
                         if ($network) {
                             $this->unanswered($categories, $deadline);
@@ -565,6 +570,10 @@ final class Dispatcher
         } catch (\Throwable $error) {
             $this->logger->debug('the transport threw; treated as no answer', ['error' => $error->getMessage()]);
             $response = Response::none();
+        }
+        if ($response->interrupted) {
+            // A large batch on a slow link times out the same way every time.
+            $this->batchSize = max(1, intdiv($this->batchSize, 2));
         }
 
         $parsed = null;

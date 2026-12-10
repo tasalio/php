@@ -10,7 +10,8 @@ namespace Tasalio\Internal;
  * after a 429 earns another.
  *
  * Kept in APCu when it is on, else in one small file in the temp directory, under a name made from
- * the host and the key. It holds times and strike counts and nothing else. A store that cannot be
+ * the host and the key. It holds times and strike counts and nothing else: for each category, until
+ * when it is held, its strikes, and until when the server's part of the hold lasts. A store that cannot be
  * read or written is the same as no hold.
  *
  * @internal
@@ -34,15 +35,15 @@ final class SharedHold
     }
 
     /**
-     * @return array<string, array{float, int}> category => [seconds left, strikes]
+     * @return array<string, array{float, int, float}> category => [seconds left, strikes, seconds left of the server's part]
      */
     public function read(): array
     {
         $now = microtime(true);
         $out = [];
-        foreach ($this->load() as $category => [$until, $strikes]) {
+        foreach ($this->load() as $category => [$until, $strikes, $kept]) {
             if ($until > $now) {
-                $out[$category] = [min($until - $now, self::MAX_SECONDS), $strikes];
+                $out[$category] = [min($until - $now, self::MAX_SECONDS), $strikes, min(max(0, $kept - $now), self::MAX_SECONDS)];
             }
         }
         $this->stored = $out !== [];
@@ -51,7 +52,7 @@ final class SharedHold
     }
 
     /**
-     * @param array<string, array{float, int}> $held category => [seconds left, strikes]
+     * @param array<string, array{float, int, float}> $held category => [seconds left, strikes, seconds left of the server's part]
      */
     public function write(array $held): void
     {
@@ -60,8 +61,8 @@ final class SharedHold
         }
         $now = microtime(true);
         $all = array_filter($this->load(), static fn (array $entry): bool => $entry[0] > $now);
-        foreach ($held as $category => [$seconds, $strikes]) {
-            $all[$category] = [$now + min($seconds, self::MAX_SECONDS), $strikes];
+        foreach ($held as $category => [$seconds, $strikes, $kept]) {
+            $all[$category] = [$now + min($seconds, self::MAX_SECONDS), $strikes, $now + min($kept, self::MAX_SECONDS)];
         }
         $this->save($all);
         $this->stored = true;
@@ -81,15 +82,15 @@ final class SharedHold
     }
 
     /**
-     * @return array<string, array{float, int}> category => [held until, strikes]
+     * @return array<string, array{float, int, float}> category => [held until, strikes, the server's part held until]
      */
     private function load(): array
     {
         $raw = $this->apcu ? apcu_fetch($this->id) : json_decode((string) @file_get_contents($this->path()), true, 4);
         $out = [];
         foreach (\is_array($raw) ? $raw : [] as $category => $entry) {
-            if (\is_string($category) && \is_array($entry) && is_numeric($entry[0] ?? null) && \is_int($entry[1] ?? null)) {
-                $out[$category] = [(float) $entry[0], $entry[1]];
+            if (\is_string($category) && \is_array($entry) && is_numeric($entry[0] ?? null) && \is_int($entry[1] ?? null) && is_numeric($entry[2] ?? null)) {
+                $out[$category] = [(float) $entry[0], $entry[1], (float) $entry[2]];
             }
         }
 
@@ -97,7 +98,7 @@ final class SharedHold
     }
 
     /**
-     * @param array<string, array{float, int}> $all
+     * @param array<string, array{float, int, float}> $all
      */
     private function save(array $all): void
     {
