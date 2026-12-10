@@ -8,76 +8,51 @@ use PHPUnit\Framework\TestCase;
 use Tasalio\Internal\Normalizer;
 
 /**
- * The bounds on the walk: a value's own code can throw, never end, or be enormous, and what comes
- * out is still one JSON-encodable property. The serialiser that returns a new serialiser forever
- * also runs in a child process, in HostileTest, where a regression is an exit code and not the end
- * of the test run.
+ * The bounds on the walk: a value can be enormous, nested without end or hold itself, and what
+ * comes out is still one JSON-encodable property, without running any of the app's code.
  */
 final class NormalizerTest extends TestCase
 {
-    public function testWhatAValueSerialisesToKeepsItsDepth(): void
+    public function testObjectsAreNamedNeverAskedToDescribeThemselves(): void
     {
-        $money = new class implements \JsonSerializable {
-            public function jsonSerialize(): mixed
-            {
-                return ['amount' => 42, 'currency' => ['code' => 'EUR', 'minor' => ['digits' => 2]]];
-            }
-        };
+        /** @var \ArrayObject<int, string> $calls */
+        $calls = new \ArrayObject();
+        $model = new class($calls) implements \JsonSerializable, \Stringable {
+            public string $visible = 'public';
 
-        self::assertSame(
-            ['total' => ['amount' => 42, 'currency' => ['code' => 'EUR', 'minor' => '[Object(1)]']], 'same' => ['amount' => 42, 'currency' => ['code' => 'EUR', 'minor' => '[Object(1)]']]],
-            (new Normalizer())->normalize(['total' => $money, 'same' => $money->jsonSerialize()]),
-        );
-    }
-
-    public function testASerialiserThatNeverEndsIsGivenUpOn(): void
-    {
-        $endless = new class implements \JsonSerializable {
-            public function jsonSerialize(): mixed
-            {
-                return new self();
-            }
-        };
-        $nested = new class($endless) implements \JsonSerializable {
-            public function __construct(private readonly object $inner)
+            /** @param \ArrayObject<int, string> $calls */
+            public function __construct(private readonly \ArrayObject $calls)
             {
             }
 
             public function jsonSerialize(): mixed
             {
-                return ['inner' => $this->inner];
-            }
-        };
+                $this->calls->append('jsonSerialize');
 
-        $out = (new Normalizer())->normalize(['v' => $endless, 'nested' => $nested, 'after' => 'kept']);
-
-        self::assertSame(['v' => Normalizer::UNREADABLE, 'nested' => ['inner' => Normalizer::UNREADABLE], 'after' => 'kept'], $out);
-    }
-
-    public function testCodeThatThrowsCostsOneProperty(): void
-    {
-        $throws = new class implements \JsonSerializable, \Stringable {
-            public function jsonSerialize(): mixed
-            {
-                throw new \RuntimeException('no');
+                return ['appended' => 'ran a query'];
             }
 
             public function __toString(): string
             {
-                throw new \RuntimeException('no');
+                $this->calls->append('__toString');
+
+                return 'ran a query';
             }
         };
-        $text = new class implements \Stringable {
-            public function __toString(): string
-            {
-                throw new \RuntimeException('no');
-            }
-        };
+        $plain = new \stdClass();
+        $plain->amount = 42;
+        $plain->model = $model;
 
-        $out = (new Normalizer())->normalize(['a' => $throws, 'b' => ['c' => $text], 'd' => 1]);
+        $out = (new Normalizer())->normalize(['model' => $model, 'list' => new \ArrayObject([1]), 'plain' => $plain, 'array' => ['model' => $model]]);
 
-        self::assertSame(['a' => Normalizer::UNREADABLE, 'b' => ['c' => Normalizer::UNREADABLE], 'd' => 1], $out);
-        self::assertSame(['plan' => 'pro'], (new Normalizer())->tags(['bad' => $text, 'worse' => [], 'plan' => 'pro']));
+        self::assertSame([
+            'model' => 'JsonSerializable@anonymous',
+            'list' => 'ArrayObject',
+            'plain' => ['amount' => 42, 'model' => 'JsonSerializable@anonymous'],
+            'array' => ['model' => 'JsonSerializable@anonymous'],
+        ], $out);
+        self::assertSame([], $calls->getArrayCopy());
+        self::assertSame(['plan' => 'pro'], (new Normalizer())->tags(['worse' => [], 'plan' => 'pro']));
     }
 
     public function testOneCallVisitsABoundedNumberOfValues(): void

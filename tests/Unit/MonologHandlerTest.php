@@ -95,7 +95,7 @@ final class MonologHandlerTest extends TestCase
         $cycle['again'] = &$cycle;
         $logger->info('hostile', ['throws' => $throws, 'cycle' => $cycle, 'resource' => fopen('php://memory', 'r'), "\xFF" => "\xFF", 'nan' => \NAN]);
         self::assertTrue($client->flush());
-        self::assertSame(['stringValue' => '[Unreadable]'], $this->sent()[0][4]['throws']);
+        self::assertSame(['stringValue' => 'JsonSerializable@anonymous'], $this->sent()[0][4]['throws']);
     }
 
     public function testAClientThatLogsThroughTheSameLoggerDoesNotFeedItself(): void

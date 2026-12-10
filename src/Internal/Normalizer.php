@@ -13,12 +13,10 @@ namespace Tasalio\Internal;
  * difference between a slightly shorter field and no data at all. What comes out is always
  * JSON-encodable: no resources, no NAN or INF, no cycles.
  *
- * It is also about surviving the value. A value's own code runs here (`jsonSerialize()`,
- * `__toString()`), and it can throw, or return a fresh copy of itself forever. So the walk is
- * bounded three ways, none of which depends on what the value says about itself: the depth the
- * server accepts, a fixed number of `jsonSerialize()` results followed for one value, and a budget
- * of nodes for one call. Past any of them the value becomes a placeholder. Without that, the way
- * out of a self-replicating serialiser is the memory limit, which no `catch` sees.
+ * It never runs the app's code. `jsonSerialize()`, `__toString()`, property hooks and lazy
+ * objects can query a database or throw, so an object that is not a plain `stdClass` or a known
+ * value (dates, enums, throwables) is sent as its class name. The walk is bounded by the depth the
+ * server accepts and a budget of nodes for one call.
  *
  * @internal
  */
@@ -26,10 +24,6 @@ final class Normalizer
 {
     public const REDACTED = '[Filtered]';
 
-    public const UNREADABLE = '[Unreadable]';
-
-    /** `jsonSerialize()` results followed for one value before giving up on it. */
-    private const MAX_UNWRAPS = 8;
     /** Nested values visited in one normalize() call. An event the server accepts has far fewer. */
     private const MAX_NODES = 10_000;
 
@@ -126,12 +120,7 @@ final class Normalizer
             return '[Resource]';
         }
 
-        try {
-            return $this->object($key, $value, $depth, $path, $onDrop, $budget);
-        } catch (\Throwable) {
-            // The value's own code threw. One unreadable property, not a lost event.
-            return self::UNREADABLE;
-        }
+        return $this->object($key, $value, $depth, $path, $onDrop, $budget);
     }
 
     /**
@@ -157,35 +146,11 @@ final class Normalizer
         if ($value instanceof \Throwable) {
             return ['name' => $value::class, 'message' => Bytes::truncate($value->getMessage(), $this->maxStringBytes)];
         }
+        if ($value::class !== \stdClass::class) {
+            return get_debug_type($value);
+        }
         if ($path->offsetExists($value)) {
             return '[Circular]';
-        }
-
-        if ($value instanceof \JsonSerializable) {
-            // Followed in a loop, not by recursing: what it returns is the same value in another
-            // form and sits at the same depth, so depth alone would never end a serialiser that
-            // returns a new serialiser.
-            $form = $value;
-            $seen = [];
-            try {
-                for ($unwraps = 0; $form instanceof \JsonSerializable; ++$unwraps) {
-                    if ($unwraps >= self::MAX_UNWRAPS || --$budget < 0 || $path->offsetExists($form)) {
-                        return self::UNREADABLE;
-                    }
-                    $path->offsetSet($form, null);
-                    $seen[] = $form;
-                    $form = $form->jsonSerialize();
-                }
-
-                return $this->visit($key, $form, $depth, $path, $onDrop, $budget);
-            } finally {
-                foreach ($seen as $object) {
-                    $path->offsetUnset($object);
-                }
-            }
-        }
-        if ($value instanceof \Stringable) {
-            return $this->visit($key, (string) $value, $depth, $path, $onDrop, $budget);
         }
 
         $vars = get_object_vars($value);
