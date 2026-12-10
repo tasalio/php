@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.5.0
+
+Implements SDK spec 1.5.0.
+
+### Behaviour
+
+- Breaking: `checkIn()`, `withHeartbeat()` and Laravel's `->tasalioMonitor()` take a heartbeat's handle (`nightly-sync`) and post to `/v1/check-ins` with the secret key. A `monitor` option (`schedule` or `interval_seconds`, `timezone`, `grace`, `name`) creates or updates the heartbeat. A 32-character token is still pinged as before. An exit code is a status: `0` is `ok`, `1` to `255` is `fail` with the code.
+- Check-ins are queued and sent with the next flush, in the order they were made: one that meets a network error, a timeout, `408` or a `5xx` is tried 3 times before the next goes, at most 100 wait, and a handle the server does not know is not checked in again. `output` keeps its last 10,000 bytes, redacted.
+- No check-in is sent from the `development`, `dev`, `local`, `test` and `testing` environments unless `heartbeats` (`TASALIO_HEARTBEATS`) is `true`.
+- `startHeartbeat($handle)` for a worker that runs for good, with `tick()` and `stop()`.
+- Laravel: `->tasalioMonitor()` names the heartbeat after the task and sends the task's cron expression and time zone on the start, the exit code and the end of a captured output on a failure. A task that runs more often than once a minute is not checked in.
+- Symfony: `heartbeats` maps a Scheduler message to a handle (`~` for the class name) and sends the trigger's schedule.
+- Redaction runs after `beforeSend`, `beforeTrack`, `beforeSendLog` and `beforeSendSpan` and before anything is cut, so a hook cannot put a secret back and a cut cannot hide one from a pattern. It covers exception messages, the raw stack, source lines, breadcrumbs, tags, context, log bodies, span names and attributes at any depth.
+- Values are redacted by shape wherever they appear: private keys, the password in a URL, secrets in a query string or assigned to a name, JWTs, API keys of well-known formats, `Authorization` values, card numbers that pass a Luhn check and IBANs that pass theirs.
+- New options: `redactValues` (strings to filter wherever they appear; the key is always one), `redactEnvValues` (on: the values of environment variables named like secrets), `requestHeaders` (header names to send besides the safe ones). `redactedKeys` takes `/patterns/` as well as words.
+- Laravel's `$dontFlash` names and Symfony's form-login `password_parameter` are redacted keys, matched as the exact names they are.
+- Queues: logs and spans each have their own, `maxQueueSize` is 10,000 records a queue, and `maxQueueBytes` (16 MiB) bounds them together; past it the oldest spans go first, then logs, events and errors. `maxBatchSize` (1,000) halves after a request that timed out.
+- `logLevel` (`TASALIO_LOG_LEVEL`, `info`) is the lowest level sent, and `maxLogsPerSecond` (1,000) drops what a runaway loop logs past it, counted in the client report.
+- A rate limit or an outage one web request met holds the requests that follow, through APCu when it is on and otherwise a file in the temp directory that holds only times.
+- `408` is retried like `503`. A `Retry-After` is honoured for an hour at most. An HTML answer, whatever its status, is a proxy or a portal and not ingest: nothing is dropped or switched off for it.
+- A CLI process flushes on `SIGTERM` and `SIGINT`, then lets the signal end it; an app's own handler is left alone. `handleSignals: false` turns it off.
+- `track()` takes `eventId` and `captureException()` takes it in its hint, so a retry of yours is one record. Requests carry `sent_at`.
+- A request from a crawler, a headless browser or an uptime check is not traced. Its errors still are.
+- A database span's statement is cut to 16 KiB and then masked: `"…"` on MySQL, `X'…'`, `0x…`, `E'…'` and `$tag$…$tag$` as well as `'…'` and numbers.
+- `release` is read from more platforms and CI systems, in a fixed order, and a variable left as an unexpanded template is passed over. `AWS_LAMBDA_FUNCTION_VERSION` is no longer read.
+- Log lines given an exception or an array as their message keep it as attributes; a resource has `process.pid`.
+
+### Fixed
+
+- A `before*` hook that tracks, captures or flushes on the same client no longer calls itself: what it captures is queued, and its `flush()` returns `false`.
+- A tag whose value is an object is left out instead of read with `__toString()`.
+- Rate limits, holds and durations follow a monotonic clock, so a wall clock set back cannot park the queue or send a negative duration.
+
 ## 0.4.1
 
 ### Fixed
