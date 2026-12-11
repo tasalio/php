@@ -500,4 +500,25 @@ final class ClientTest extends TestCase
         $sent = array_column(array_values(array_filter($transport->requests, static fn (array $r): bool => $r['path'] === '/v1/check-ins')), 'body');
         self::assertSame([['worker', 'ok'], ['worker', 'ok'], ['nightly', 'start']], array_map(static fn (array $b): array => [$b['handle'] ?? null, $b['status'] ?? null], $sent));
     }
+
+    public function testARequestCarryingOnlyTheClientReportHonoursAHoldAndGivesUpAfterTheNetworkBudget(): void
+    {
+        $transport = new RecordingTransport();
+        $clock = new FakeClock();
+        $client = $this->client($transport, ['clock' => $clock->clock, 'beforeTrack' => [static fn (): null => null]]);
+        $client->track('dropped');
+
+        $transport->respond(429, ['error' => 'rate_limited'], ['Retry-After' => '60']);
+        self::assertTrue($client->flush());
+        self::assertTrue($client->flush());
+        self::assertCount(1, $transport->requests, 'sent again while the server asked it to wait');
+
+        $clock->ahead += 61;
+        foreach ([1, 2, 3] as $_) {
+            $transport->respond(0);
+            $client->flush();
+        }
+        $client->flush();
+        self::assertCount(4, $transport->requests, 'sent again after the network budget ran out');
+    }
 }

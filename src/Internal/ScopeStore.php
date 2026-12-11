@@ -11,10 +11,11 @@ use Tasalio\Span;
  * Where one client's current scope lives. Every client has its own, so a scope entered through one
  * client is invisible to another.
  *
- * A stack per execution context: the main program, and each running Fiber. Work run inside a Fiber
- * (ReactPHP, Amp, Revolt) keeps its scopes while other Fibers run, and a Fiber that has not entered
- * a scope of its own starts from the client's root scope, never from whichever Fiber ran last.
- * Nothing is kept in a static, so nothing survives the client.
+ * A stack per execution context: the main program, each running Fiber, and each Swoole or OpenSwoole
+ * coroutine. Work run inside a Fiber (ReactPHP, Amp, Revolt) or a coroutine (Octane on Swoole) keeps
+ * its scopes while others run, and one that has not entered a scope of its own starts from the
+ * client's root scope, never from whichever ran last. A coroutine's scopes are kept by its context
+ * object, so they go when it ends. Nothing is kept in a static, so nothing survives the client.
  *
  * A unit of work started inside another (a sync job in a request, `Artisan::call` in a job) nests:
  * the outer scope is current again once the inner unit's root span ends. Once an outermost unit's
@@ -27,15 +28,30 @@ final class ScopeStore
     /** A unit that never ends must not let the scopes it nested in pile up in a long-running worker. */
     private const MAX_NESTED = 16;
 
-    /** @var \WeakMap<object, array{entered: Scope|null, stack: list<Scope>, outer: list<Scope>}> keyed by Fiber */
-    private \WeakMap $fibers;
+    /** @var \WeakMap<object, array{entered: Scope|null, stack: list<Scope>, outer: list<Scope>}> keyed by Fiber or coroutine context */
+    private \WeakMap $contexts;
 
     /** @var array{entered: Scope|null, stack: list<Scope>, outer: list<Scope>} */
     private array $main = ['entered' => null, 'stack' => [], 'outer' => []];
 
+    /** @var (\Closure(): ?object)|null the running coroutine's context, null outside one */
+    private readonly ?\Closure $coroutine;
+
     public function __construct(private readonly Scope $root)
     {
-        $this->fibers = new \WeakMap();
+        $this->contexts = new \WeakMap();
+        $coroutine = null;
+        foreach (['Swoole\\Coroutine', 'OpenSwoole\\Coroutine'] as $class) {
+            if (class_exists($class, false)) {
+                $coroutine = static function () use ($class): ?object {
+                    $context = $class::getCid() > 0 ? $class::getContext() : null;
+
+                    return \is_object($context) ? $context : null;
+                };
+                break;
+            }
+        }
+        $this->coroutine = $coroutine;
     }
 
     public function current(): Scope
@@ -116,12 +132,12 @@ final class ScopeStore
      */
     private function load(): array
     {
-        $fiber = \Fiber::getCurrent();
-        if ($fiber === null) {
+        $context = $this->context();
+        if ($context === null) {
             return $this->main;
         }
 
-        return $this->fibers[$fiber] ?? ['entered' => null, 'stack' => [], 'outer' => []];
+        return $this->contexts[$context] ?? ['entered' => null, 'stack' => [], 'outer' => []];
     }
 
     /**
@@ -129,13 +145,19 @@ final class ScopeStore
      */
     private function save(array $state): void
     {
-        $fiber = \Fiber::getCurrent();
-        if ($fiber === null) {
+        $context = $this->context();
+        if ($context === null) {
             $this->main = $state;
         } elseif ($state['entered'] === null && $state['stack'] === [] && $state['outer'] === []) {
-            unset($this->fibers[$fiber]);
+            unset($this->contexts[$context]);
         } else {
-            $this->fibers[$fiber] = $state;
+            $this->contexts[$context] = $state;
         }
+    }
+
+    /** The running coroutine's context, else the running Fiber, else null for the main program. */
+    private function context(): ?object
+    {
+        return ($this->coroutine !== null ? ($this->coroutine)() : null) ?? \Fiber::getCurrent();
     }
 }

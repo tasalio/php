@@ -10,6 +10,7 @@ use Illuminate\Console\Events\ScheduledTaskFailed;
 use Illuminate\Console\Events\ScheduledTaskStarting;
 use Illuminate\Console\Scheduling\CacheEventMutex;
 use Illuminate\Console\Scheduling\Event as ScheduledEvent;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Contracts\Debug\ExceptionHandler;
@@ -445,6 +446,19 @@ final class LaravelTest extends TestCase
         $sent = \is_string($finish['output'] ?? null) ? $finish['output'] : '';
         self::assertStringEndsWith("password=[Filtered]\nthe last line\n", $sent);
         self::assertLessThanOrEqual(10_000, \strlen($sent));
+    }
+
+    public function testAScheduledTaskThatThrowsChecksInItsFailureFromScheduleRun(): void
+    {
+        $this->app->make(Repository::class)->set('cache.default', 'array');
+        $console = $this->app->make(ConsoleKernel::class);
+        $task = $this->app->make(Schedule::class)->call(static fn () => throw new \RuntimeException('report failed'))->name('reports')->everyMinute();
+        $task->tasalioMonitor('nightly-reports'); // @phpstan-ignore method.notFound (a macro)
+
+        $console->call('schedule:run');
+        $this->app->make(Client::class)->flush();
+
+        self::assertSame([['nightly-reports', 'start'], ['nightly-reports', 'fail']], array_map(static fn (array $c): array => [$c['handle'] ?? null, $c['status'] ?? null], $this->checkIns()));
     }
 
     public function testATaskThatRunsMoreOftenThanOnceAMinuteIsNotCheckedIn(): void

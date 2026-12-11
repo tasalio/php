@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A request carrying only the client report holds on a `429`, backs off on a `5xx`, and is given up after the retry budget, like any other. A `200` HTML page no longer counts as delivering it.
+- Swoole and OpenSwoole: each coroutine keeps its own scope, so requests served at once in one Octane worker no longer share a user.
+
 ## 0.6.0
 
 Implements SDK spec 1.6.0.

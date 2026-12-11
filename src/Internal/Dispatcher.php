@@ -76,6 +76,8 @@ final class Dispatcher
     private bool $billingWarned = false;
     private bool $otlpStopped = false;
     private bool $sending = false;
+    /** Attempts at a request carrying only the client report, which has no entry to count them on. */
+    private int $reportAttempts = 0;
     /** Records in one request: halved after a timeout or a reset, restored once the server answers with a success or a refusal. */
     private int $batchSize;
     /** @var array{requests: int, bytes_raw: int, bytes_sent: int, queue_high_water: int} what sending cost since the last report */
@@ -236,14 +238,7 @@ final class Dispatcher
         if ($this->backoff->isHeld(self::BATCH_CATEGORIES) || $this->expired($deadline)) {
             return;
         }
-        $built = $this->build('/v1/batch', [], true);
-        $delivery = $this->send('/v1/batch', $built['body'], $this->gzip, $deadline);
-        if ($delivery['status'] >= 200 && $delivery['status'] < 300 && $built['taken'] !== null) {
-            $this->reports->commit($built['taken']);
-        }
-        if ($delivery['status'] === 0) {
-            $this->unanswered([], $deadline);
-        }
+        $this->sendChunk($this->events, [], '/v1/batch', self::BATCH_CATEGORIES, $deadline);
     }
 
     /**
@@ -388,9 +383,7 @@ final class Dispatcher
                             if ($otlp) {
                                 return ['kind' => 'answered', 'accepted' => $this->otlpRejected($endpoint, $delivery['body'], \count($entries)) ? [] : $entries];
                             }
-                            if ($built['taken'] !== null) {
-                                $this->reports->commit($built['taken']);
-                            }
+                            $this->commitReport($built['taken']);
                             foreach (Diagnostics::lines($delivery['body']) as $line) {
                                 $this->logger->warn($line);
                             }
@@ -401,7 +394,10 @@ final class Dispatcher
 
                             return ['kind' => 'answered', 'accepted' => array_values(array_filter($entries, static fn (Entry $e): bool => !\in_array($e, $rejected, true)))];
                         }
-                        // Refused outright. The report rode in the refused body, so it is not committed.
+                        // Refused outright. The report rode in the refused body, so it is not committed, unless it was the whole body.
+                        if ($entries === []) {
+                            $this->commitReport($built['taken']);
+                        }
                         $this->refused($endpoint, $decision->code, $entries);
 
                         return ['kind' => 'answered', 'accepted' => []];
@@ -468,18 +464,22 @@ final class Dispatcher
                             return ['kind' => 'retry'];
                         }
                         $network = $decision->code === 'network';
-                        $attempts = 0;
+                        $attempts = $entries === [] ? ++$this->reportAttempts : 0;
                         foreach ($entries as $entry) {
                             ++$entry->attempts;
                             $attempts = max($attempts, $entry->attempts);
                         }
                         $budget = $network ? Backoff::MAX_NETWORK_ATTEMPTS : Backoff::MAX_ATTEMPTS;
                         if ($attempts >= $budget) {
+                            $what = $entries === [] ? 'the client report' : \count($entries).' record(s)';
                             $this->logger->warn($network
-                                ? \count($entries)." record(s) dropped after {$attempts} attempts with no answer from the server"
-                                : \count($entries)." record(s) dropped after {$attempts} failed attempts ({$decision->code})");
+                                ? "{$what} dropped after {$attempts} attempts with no answer from the server"
+                                : "{$what} dropped after {$attempts} failed attempts ({$decision->code})");
                             foreach ($entries as $entry) {
                                 $this->reports->record('send_error', $entry->category);
+                            }
+                            if ($entries === []) {
+                                $this->commitReport($built['taken']);
                             }
                             $queue->remove($entries);
                             $this->succeeded($categories);
@@ -504,6 +504,19 @@ final class Dispatcher
             }
         } finally {
             $queue->release($entries);
+        }
+    }
+
+    /**
+     * The counts a request carried are settled: delivered, or given up with the request.
+     *
+     * @param array<string, int>|null $taken
+     */
+    private function commitReport(?array $taken): void
+    {
+        if ($taken !== null) {
+            $this->reports->commit($taken);
+            $this->reportAttempts = 0;
         }
     }
 
