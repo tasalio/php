@@ -1,3 +1,6 @@
+includes:
+    - phpstan.dbal.php
+
 parameters:
     level: max
     # The public methods take `mixed` and document the real type, then check it: a caller is not

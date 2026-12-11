@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Tasalio\Internal;
 
 /**
- * The trail of what happened before an error, as a ring buffer bounded in count and per message, so
+ * The trail of what happened before an error, the oldest dropped first, bounded in count and per message, so
  * one logged blob cannot become the size of the whole error budget.
  *
  * @internal

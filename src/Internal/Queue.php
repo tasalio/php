@@ -54,11 +54,6 @@ final class Queue
         return $this->size - $this->leasedSize;
     }
 
-    public function isEmpty(): bool
-    {
-        return $this->items === [];
-    }
-
     /** Seal and append. False when the record cannot be encoded; nothing is queued then. */
     public function push(string $category, mixed $item, string $channel = ''): bool
     {

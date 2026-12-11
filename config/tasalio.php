@@ -30,7 +30,7 @@ return [
     'trace_propagation_targets' => array_filter(explode(',', (string) env('TASALIO_TRACE_PROPAGATION_TARGETS', ''))),
 
     // Requests to these paths are not traced. `*` matches anything.
-    'ignore_paths' => ['up', 'horizon*', 'telescope*', '_debugbar*', 'pulse*', 'livewire/livewire.js'],
+    'ignore_paths' => ['up', 'horizon', 'horizon/*', 'telescope', 'telescope/*', '_debugbar/*', 'pulse', 'pulse/*', 'livewire*/livewire*.js'],
 
     'integrations' => [
         'requests' => true,
@@ -39,6 +39,8 @@ return [
         'http_client' => true,
         'commands' => true,
         'scheduler' => true,
+        'mail' => true,
+        'notifications' => true,
     ],
 
     // Any other option of Tasalio\Client, such as 'sendDefaultPii', 'redactedKeys' or 'beforeSend'.

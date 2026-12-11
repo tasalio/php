@@ -12,6 +12,7 @@ use Illuminate\Console\Scheduling\CacheEventMutex;
 use Illuminate\Console\Scheduling\Event as ScheduledEvent;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Contracts\Queue\Job;
@@ -22,17 +23,24 @@ use Illuminate\Foundation\Bootstrap\HandleExceptions;
 use Illuminate\Foundation\Bootstrap\RegisterProviders;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Http\Request;
+use Illuminate\Notifications\Events\NotificationFailed;
+use Illuminate\Notifications\Notification;
 use Illuminate\Queue\Events\JobExceptionOccurred;
+use Illuminate\Queue\Events\JobFailed;
 use Illuminate\Queue\Events\JobProcessed;
 use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\Events\JobTimedOut;
 use Illuminate\Routing\Events\RouteMatched;
 use Illuminate\Routing\Route as RouteObject;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Notification as Notifications;
 use Illuminate\Support\Facades\Route;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Output\BufferedOutput;
+use Symfony\Component\Mailer\Transport\NullTransport;
 use Symfony\Component\Process\Process;
 use Tasalio\Client;
 use Tasalio\Laravel\TasalioServiceProvider;
@@ -49,6 +57,9 @@ final class LaravelTest extends TestCase
 {
     private static int $sentDuringRequest = -1;
     private static int $stackDepth = 0;
+
+    /** @var array<string, mixed> tasalio config for the next setUp() */
+    private static array $config = [];
     private RecordingTransport $transport;
     private Application $app;
 
@@ -75,6 +86,13 @@ final class LaravelTest extends TestCase
 
                     return 'order '.$id;
                 });
+                Route::get('/later', static function () {
+                    Container::getInstance()->make(Client::class)->setUser('7');
+                    app()->terminating(static fn () => Container::getInstance()->make(Client::class)->track('terminating'));
+                    \Illuminate\Support\defer(static fn () => Container::getInstance()->make(Client::class)->track('deferred'));
+
+                    return 'later';
+                });
                 Route::get('/charges/{id}', static function (string $id) {
                     Http::fake();
                     Http::get('https://user:pass@api.example.com/v1/charges/'.$id.'?expand=1');
@@ -92,6 +110,7 @@ final class LaravelTest extends TestCase
                     throw new \RuntimeException('checkout failed');
                 });
             })
+            ->withMiddleware()
             ->withExceptions(static function (Exceptions $exceptions): void {
                 $exceptions->dontReport(IgnoredFailure::class);
                 $exceptions->dontFlash('door_code');
@@ -99,11 +118,13 @@ final class LaravelTest extends TestCase
             ->withProviders([TasalioServiceProvider::class])
             ->create();
         $this->app->beforeBootstrapping(RegisterProviders::class, static function (Application $app) use ($transport): void {
-            $app->make(Repository::class)->set('tasalio', ['key' => 'tsl_sk_laravel', 'enabled' => true, 'heartbeats' => 'true', 'options' => ['transport' => $transport, 'autoFlush' => false, 'logger' => static function (): void {}]]);
+            $app->make(Repository::class)->set('tasalio', self::$config + ['key' => 'tsl_sk_laravel', 'enabled' => true, 'heartbeats' => 'true', 'trace_propagation_targets' => [' api.internal'], 'options' => ['transport' => $transport, 'autoFlush' => false, 'logger' => static function (): void {}]]);
             $app->make(Repository::class)->set('database.default', 'sqlite');
             $app->make(Repository::class)->set('database.connections.sqlite.database', ':memory:');
             $app->make(Repository::class)->set('queue.default', 'sync');
             $app->make(Repository::class)->set('logging.default', 'null');
+            $app->make(Repository::class)->set('mail.default', 'discard');
+            $app->make(Repository::class)->set('mail.mailers.discard', ['transport' => 'discard']);
         });
         $this->app->make(Kernel::class)->bootstrap();
     }
@@ -125,6 +146,51 @@ final class LaravelTest extends TestCase
         $query = $this->span(Span::CLIENT);
         self::assertSame($server['spanId'], $query['parentSpanId']);
         self::assertContains('after_response', array_column($this->transport->records('/v1/batch', 'batch'), 'name'));
+    }
+
+    public function testTerminatingCallbacksAndDeferredWorkKeepTheRequestsUserAndTrace(): void
+    {
+        $this->get('/later');
+
+        $server = $this->span(Span::SERVER);
+        $events = $this->transport->records('/v1/batch', 'batch');
+        self::assertSame(['deferred', 'terminating'], array_column($events, 'name'));
+        foreach ($events as $event) {
+            self::assertSame('7', $event['user_id'] ?? null);
+            self::assertSame($server['traceId'], $event['trace_id'] ?? null);
+        }
+    }
+
+    public function testAJobThatFailsOrTimesOutIsAFailedSpanAndATimeoutIsSentAtOnce(): void
+    {
+        $events = $this->app->make(Dispatcher::class);
+        $events->dispatch(new JobProcessing('redis', $this->job('A')));
+        $events->dispatch(new JobFailed('redis', $this->job('A'), new \RuntimeException('gave up')));
+        $events->dispatch(new JobProcessed('redis', $this->job('A')));
+        $events->dispatch(new JobProcessing('redis', $this->job('B')));
+        $events->dispatch(new JobTimedOut('redis', $this->job('B')));
+
+        self::assertSame(['gave up', 'timed out'], array_map(static fn (array $s): mixed => Wire::get($s, 'status', 'message'), $this->transport->spans()));
+        self::assertSame([], $this->transport->records('/v1/errors', 'errors'));
+    }
+
+    public function testMailAndNotificationsAreSpansWithoutAddresses(): void
+    {
+        Mail::extend('discard', static fn () => new NullTransport());
+        $client = $this->app->make(Client::class);
+        $unit = $client->startUnit('mailer');
+        Mail::raw('hello', static fn (\Illuminate\Mail\Message $message) => $message->to('ada@example.com')->subject('hi'));
+        Notifications::route(PingChannel::class, 'ada@example.com')->notifyNow(new Ping());
+        Notifications::route(PingChannel::class, 'ada@example.com')->notifyNow(new Ping(fail: true));
+        $unit->end();
+        $client->flush();
+
+        $spans = array_values(array_filter($this->transport->spans(), static fn (array $s): bool => $s['name'] !== 'mailer'));
+        self::assertSame(['mail.send', 'notification.send', 'notification.send'], array_column($spans, 'name'));
+        self::assertSame([Span::CLIENT, Span::CLIENT, Span::CLIENT], array_column($spans, 'kind'));
+        self::assertSame(PingChannel::class, Wire::attribute($spans[1], 'notification.channel'));
+        self::assertSame([0, 0, 2], array_map(static fn (array $s): mixed => Wire::get($s, 'status', 'code'), $spans));
+        self::assertStringNotContainsString('ada@', (string) json_encode($spans));
     }
 
     public function testTheNextRequestDoesNotSendInsideTheFloorAnUnavailableHostSet(): void
@@ -200,6 +266,26 @@ final class LaravelTest extends TestCase
         self::assertSame($depth, self::$stackDepth, 'the handler was wrapped again on a later request');
     }
 
+    public function testWithRequestTracingOffEachRequestStillStartsFresh(): void
+    {
+        $this->tearDown();
+        self::$config = ['integrations' => ['requests' => false]];
+        try {
+            $this->setUp();
+        } finally {
+            self::$config = [];
+        }
+        $this->get('/orders/1?user=7');
+        $this->get('/orders/2');
+        $this->app->make(Client::class)->flush();
+
+        $events = array_values(array_filter($this->transport->records('/v1/batch', 'batch'), static fn (array $e): bool => $e['name'] === 'after_response'));
+        $users = array_map(static fn (array $e): ?string => \is_string($e['user_id'] ?? null) ? $e['user_id'] : null, $events);
+        self::assertSame('7', $users[0]);
+        self::assertSame([null], array_values(array_unique(\array_slice($users, 1), \SORT_REGULAR)));
+        self::assertSame([], array_filter($this->transport->spans(), static fn (array $s): bool => $s['kind'] === Span::SERVER));
+    }
+
     public function testAWorkerJobTakesNoUserFromAnEarlierJob(): void
     {
         $events = $this->app->make(Dispatcher::class);
@@ -222,21 +308,85 @@ final class LaravelTest extends TestCase
     public function testJobAndScheduledTaskFailuresFollowTheHandlersRules(): void
     {
         $events = $this->app->make(Dispatcher::class);
-        $events->dispatch(new JobProcessing('redis', $this->job('A')));
-        $events->dispatch(new JobExceptionOccurred('redis', $this->job('A'), new IgnoredFailure('job ignored')));
-        $events->dispatch(new JobProcessing('redis', $this->job('B')));
-        $events->dispatch(new JobExceptionOccurred('redis', $this->job('B'), new \RuntimeException('job failed')));
+        $handler = $this->app->make(ExceptionHandler::class);
+        // What the worker and schedule:run do: the event, then the handler's report().
+        foreach (['A' => new IgnoredFailure('job ignored'), 'B' => new \RuntimeException('job failed')] as $name => $error) {
+            $events->dispatch(new JobProcessing('redis', $this->job($name)));
+            $events->dispatch(new JobExceptionOccurred('redis', $this->job($name), $error));
+            $handler->report($error);
+        }
+        $events->dispatch(new JobProcessing('redis', $this->job('C')));
+        $events->dispatch(new JobExceptionOccurred('redis', $this->job('C'), new \RuntimeException('caught around dispatchSync')));
 
         $task = new ScheduledEvent($this->app->make(CacheEventMutex::class), 'reports:send');
-        $events->dispatch(new ScheduledTaskStarting($task));
-        $events->dispatch(new ScheduledTaskFailed($task, new IgnoredFailure('task ignored')));
-        $events->dispatch(new ScheduledTaskStarting($task));
-        $events->dispatch(new ScheduledTaskFailed($task, new \RuntimeException('task failed')));
+        foreach ([new IgnoredFailure('task ignored'), new \RuntimeException('task failed')] as $error) {
+            $events->dispatch(new ScheduledTaskStarting($task));
+            $events->dispatch(new ScheduledTaskFailed($task, $error));
+            $handler->report($error);
+        }
+        $this->app->make(Client::class)->flush();
 
         $errors = $this->transport->records('/v1/errors', 'errors');
         self::assertSame(['job failed', 'task failed'], array_map(static fn (array $e): mixed => Wire::get($e, 'exceptions', 0, 'value'), $errors));
         self::assertSame(['job', 'job'], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'type'), $errors));
         self::assertSame([false, false], array_map(static fn (array $e): mixed => Wire::get($e, 'mechanism', 'handled'), $errors));
+    }
+
+    public function testAJobThatCallsACommandThatThrowsStillEnds(): void
+    {
+        $events = $this->app->make(Dispatcher::class);
+        $kernel = $this->app->make(ConsoleKernel::class);
+        self::assertInstanceOf(\Illuminate\Foundation\Console\Kernel::class, $kernel);
+        $kernel->registerCommand(new ExplodeCommand());
+        $events->dispatch(new JobProcessing('redis', $this->job('A')));
+        try {
+            $kernel->call('explode');
+            self::fail('the command did not throw');
+        } catch (\RuntimeException) {
+        }
+        $events->dispatch(new JobProcessed('redis', $this->job('A')));
+
+        self::assertSame(['explode', 'A'], array_column(array_values(array_filter($this->transport->spans(), static fn (array $s): bool => $s['kind'] !== Span::CLIENT)), 'name'));
+    }
+
+    public function testTheMonitorMacroExistsWithTheSchedulerIntegrationOff(): void
+    {
+        $this->app->make(Repository::class)->set('tasalio.integrations.scheduler', false);
+        $provider = new TasalioServiceProvider($this->app);
+        $provider->register();
+        $provider->boot();
+
+        self::assertTrue(ScheduledEvent::hasMacro('tasalioMonitor'));
+    }
+
+    public function testOutgoingCallsKeepTheAppsTraceparentAndBaggageAndPagesGetTheTraceMeta(): void
+    {
+        $client = $this->app->make(Client::class);
+        $sent = [];
+        Http::fake(static function (\Illuminate\Http\Client\Request $request) use (&$sent) {
+            $sent[] = $request->headers();
+
+            return Http::response();
+        });
+        $client->startRequest(['headers' => ['baggage' => 'tasalio.device_id=d1']]);
+        Http::withHeaders(['Traceparent' => '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01', 'Baggage' => 'vendor=1'])->get('https://eu.api.internal/x');
+        $meta = \Illuminate\Support\Facades\Blade::render('@tasalioMeta');
+        $client->endRequest();
+
+        self::assertSame(['00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'], $sent[0]['Traceparent'] ?? $sent[0]['traceparent'] ?? null);
+        self::assertSame(['vendor=1,tasalio.device_id=d1'], $sent[0]['Baggage'] ?? $sent[0]['baggage'] ?? null);
+        self::assertMatchesRegularExpression('/^<meta name="traceparent" content="00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]">\n<meta name="baggage" content="tasalio.device_id=d1">$/', $meta);
+        self::assertSame('', \Illuminate\Support\Facades\Blade::render('@tasalioMeta'));
+    }
+
+    public function testALivewireUpdateIsNamedByAWellFormedComponentNameOnly(): void
+    {
+        $route = new RouteObject(['POST'], 'livewire/update', static fn () => null);
+        $named = static fn (string $name): string => \Tasalio\Laravel\TraceRequests::route(Request::create('/livewire/update', 'POST', ['components' => [['snapshot' => json_encode(['memo' => ['name' => $name]]), 'calls' => [['method' => 'save']]]]]), $route);
+
+        self::assertSame('livewire:admin.users-table', $named('admin.users-table'));
+        self::assertSame('/livewire/update', $named(str_repeat('x', 101)));
+        self::assertSame('/livewire/update', $named('a b'));
     }
 
     public function testABackgroundTaskFinishesTheRunItStartedFromTheScheduleFinishProcess(): void
@@ -447,6 +597,39 @@ final class LaravelTest extends TestCase
 
 final class IgnoredFailure extends \RuntimeException
 {
+}
+
+final class ExplodeCommand extends \Illuminate\Console\Command
+{
+    protected $signature = 'explode';
+
+    public function handle(): never
+    {
+        throw new \RuntimeException('boom');
+    }
+}
+
+final class Ping extends Notification
+{
+    public function __construct(public readonly bool $fail = false)
+    {
+    }
+
+    /** @return list<class-string> */
+    public function via(object $notifiable): array
+    {
+        return [PingChannel::class];
+    }
+}
+
+final class PingChannel
+{
+    public function send(object $notifiable, Ping $notification): void
+    {
+        if ($notification->fail) {
+            Container::getInstance()->make(Dispatcher::class)->dispatch(new NotificationFailed($notifiable, $notification, self::class));
+        }
+    }
 }
 
 final class SendReceipt

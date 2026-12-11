@@ -6,13 +6,13 @@ namespace Tasalio\Laravel;
 
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
-use Symfony\Component\HttpFoundation\Response;
 use Tasalio\Client;
 
 /**
- * The request's scope and span, from its first middleware to after the response has been sent.
+ * The request's scope and span, from its first middleware. The service provider ends it after the
+ * terminating callbacks and defer() have run.
  *
- * @internal wired up by the bundle or the service provider
+ * @internal
  */
 final class TraceRequests
 {
@@ -24,7 +24,7 @@ final class TraceRequests
     {
         $this->client->guard(function () use ($request): void {
             $ignored = array_filter((array) config('tasalio.ignore_paths', []), \is_string(...));
-            if ($ignored !== [] && $request->is(...$ignored)) {
+            if (config('tasalio.integrations.requests', true) === false || ($ignored !== [] && $request->is(...$ignored))) {
                 $this->client->enterScope();
 
                 return;
@@ -40,22 +40,15 @@ final class TraceRequests
         return $next($request);
     }
 
-    /** The request span ends here; what was captured is sent once the terminating callbacks have run too. */
-    public function terminate(Request $request, Response $response): void
-    {
-        $this->client->endRequest($response->getStatusCode());
-    }
-
-    /** `/users/{id}`, or a Livewire update named by its component and method. */
+    /** `/users/{id}`, or a Livewire update named by its component, whose name the request itself carries. */
     public static function route(Request $request, Route $route): string
     {
         $uri = '/'.ltrim($route->uri(), '/');
         if (str_ends_with($uri, '/livewire/update') || str_ends_with($uri, '-livewire/update')) {
             $snapshot = json_decode((string) $request->string('components.0.snapshot'), true);
             $name = \is_array($snapshot) && \is_array($snapshot['memo'] ?? null) ? ($snapshot['memo']['name'] ?? null) : null;
-            $method = $request->string('components.0.calls.0.method')->toString();
-            if (\is_string($name)) {
-                return 'livewire:'.$name.($method === '' ? '' : '@'.$method);
+            if (\is_string($name) && preg_match('/^[A-Za-z0-9._:-]{1,100}$/', $name) === 1) {
+                return 'livewire:'.$name;
             }
         }
 

@@ -17,7 +17,8 @@ use Tasalio\Span;
  * Nothing is kept in a static, so nothing survives the client.
  *
  * A unit of work started inside another (a sync job in a request, `Artisan::call` in a job) nests:
- * the outer scope is current again once the inner unit's root span ends.
+ * the outer scope is current again once the inner unit's root span ends. Once an outermost unit's
+ * root span ends, a fresh scope is current until the next unit starts.
  *
  * @internal
  */
@@ -78,19 +79,23 @@ final class ScopeStore
     public function enter(Scope $scope, bool $nested = false): void
     {
         $state = $this->load();
-        if ($nested && \count($state['outer']) < self::MAX_NESTED) {
-            $state['outer'][] = $this->current();
-        }
+        // Past the cap the outermost go, so each leave() still gives back the scope its own unit replaced.
+        $state['outer'] = $nested ? \array_slice([...$state['outer'], $this->current()], -self::MAX_NESTED) : [];
         $this->replace($state, $scope);
     }
 
-    /** A nested unit of work whose root span ended: the scope it was started from is current again. */
+    /**
+     * A unit of work whose root span ended: the scope a nested one was started from is current again,
+     * and after any other comes a fresh one, so nothing the unit set reaches the work after it.
+     */
     public function leave(Span $root): void
     {
-        $state = $this->load();
-        if ($state['outer'] !== [] && $this->current()->root() === $root) {
-            $this->replace($state, array_pop($state['outer']));
+        if ($this->current()->root() !== $root) {
+            return;
         }
+        $state = $this->load();
+        $outer = array_pop($state['outer']);
+        $this->replace($state, $outer ?? $this->root->detached());
     }
 
     /**

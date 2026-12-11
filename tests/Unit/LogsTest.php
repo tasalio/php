@@ -203,7 +203,7 @@ final class LogsTest extends TestCase
         $client = $this->client($transport);
         foreach (['alice', 'bob'] as $user) {
             $client->withScope(static function () use ($client, $user): void {
-                $client->scopeFromRequest(['X-Tasalio-Device-Id' => "dev-{$user}", 'X-Tasalio-Session-Id' => "ses-{$user}"]);
+                $client->scopeFromRequest(['baggage' => "tasalio.device_id=dev-{$user},tasalio.session_id=ses-{$user}"]);
                 $client->setUser(['id' => $user]);
                 $client->log('info', 'inside', ['user.id' => 'someone-else']);
             });
@@ -321,25 +321,40 @@ final class LogsTest extends TestCase
         }
     }
 
+    public function testAForbiddenAnswerHoldsLogsAndSpansForAnHourAndNeverStopsThem(): void
+    {
+        $clock = new FakeClock();
+        $transport = new RecordingTransport();
+        $dispatcher = self::dispatcher($transport, $clock);
+        $transport->respond(403, ['code' => 7, 'message' => 'monthly_cap_exceeded']);
+        $dispatcher->logs->push('log', ['body' => ['stringValue' => 'line']]);
+        self::assertFalse($dispatcher->flush());
+
+        self::assertFalse($dispatcher->otlpStopped());
+        $clock->ahead += 3599;
+        self::assertTrue($dispatcher->backoff->isHeld(['log']));
+        self::assertTrue($dispatcher->backoff->isHeld(['span']));
+        self::assertFalse($dispatcher->backoff->isHeld(['event', 'identify', 'error']));
+        $clock->ahead += 1.001;
+        self::assertTrue($dispatcher->flush());
+    }
+
     public function testARefusedKeyStopsLogsOnlyAndIsSaidOnce(): void
     {
-        foreach ([401, 403] as $status) {
-            $this->lines = [];
-            $transport = new RecordingTransport();
-            $client = $this->client($transport);
-            $transport->respond($status, ['message' => 'invalid key']);
-            $client->log('info', 'refused');
-            self::assertFalse($client->flush());
-            $client->log('info', 'ignored');
-            $client->track('order_created');
-            $client->captureMessage('still reported');
-            self::assertTrue($client->flush());
+        $transport = new RecordingTransport();
+        $client = $this->client($transport);
+        $transport->respond(401, ['message' => 'invalid key']);
+        $client->log('info', 'refused');
+        self::assertFalse($client->flush());
+        $client->log('info', 'ignored');
+        $client->track('order_created');
+        $client->captureMessage('still reported');
+        self::assertTrue($client->flush());
 
-            // The refused line is counted: a report of its own, as there was nothing else for it to ride on.
-            self::assertSame(['/v1/logs', '/v1/batch', '/v1/errors', '/v1/batch'], array_column($transport->requests, 'path'));
-            self::assertSame(['error: [tasalio] the key was refused for logs and traces (invalid key); no more logs or spans will be sent. They need the secret key (tsl_sk_…)'], $this->lines);
-            self::assertTrue($client->close());
-        }
+        // The refused line is counted: a report of its own, as there was nothing else for it to ride on.
+        self::assertSame(['/v1/logs', '/v1/batch', '/v1/errors', '/v1/batch'], array_column($transport->requests, 'path'));
+        self::assertSame(['error: [tasalio] the key was refused for logs and traces (invalid key); no more logs or spans will be sent. They need the secret key (tsl_sk_…)'], $this->lines);
+        self::assertTrue($client->close());
     }
 
     public function testPartialSuccessIsCountedAndNotSentAgain(): void

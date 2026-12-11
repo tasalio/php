@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   test:
-    name: PHP ${{ matrix.php }} ${{ matrix.os }} ${{ matrix.deps }}${{ matrix.symfony && format(' Symfony {0}', matrix.symfony) || '' }}
+    name: PHP ${{ matrix.php }} ${{ matrix.os }} ${{ matrix.deps }}${{ matrix.symfony && format(' Symfony {0}', matrix.symfony) || '' }}${{ matrix.dbal && format(' DBAL {0}', matrix.dbal) || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -23,6 +23,8 @@ jobs:
           - { os: ubuntu-latest, php: '8.2', deps: lowest }
           # Symfony 6.4 and Monolog 2.9 are older than any Laravel this package supports, so without it.
           - { os: ubuntu-latest, php: '8.2', deps: highest, symfony: '6.4.*' }
+          # DBAL 3 installs beside Symfony 7.4 at most, so beside Laravel 12; its middleware is analysed only here.
+          - { os: ubuntu-latest, php: '8.2', deps: highest, dbal: '^3.9' }
           # PHP on Windows: no CA bundle, no pcntl, no POSIX signals.
           - { os: windows-latest, php: '8.2', deps: highest }
           - { os: windows-latest, php: '8.5', deps: highest }
@@ -40,6 +42,8 @@ jobs:
           composer global require --no-interaction --no-progress symfony/flex
           composer remove --dev --no-update laravel/framework
           composer require --dev --no-update 'monolog/monolog:2.9.*'
+      - if: matrix.dbal
+        run: composer require --dev --no-update 'doctrine/dbal:${{ matrix.dbal }}'
       - run: composer update --no-interaction --no-progress --prefer-dist ${{ matrix.deps == 'lowest' && '--prefer-lowest' || '' }}
         env:
           SYMFONY_REQUIRE: ${{ matrix.symfony }}
@@ -49,6 +53,8 @@ jobs:
       - name: The bundle and the Monolog handler
         if: matrix.symfony
         run: vendor/bin/phpunit tests/Integration/SymfonyTest.php tests/Unit/SymfonySignInTest.php tests/Unit/MonologHandlerTest.php
+      - if: matrix.dbal
+        run: vendor/bin/phpstan analyse --memory-limit=1G --no-progress
 
   analyse:
     runs-on: ubuntu-latest

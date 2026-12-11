@@ -43,7 +43,7 @@ final class Privacy
                 continue;
             }
             $out[$name] = match (true) {
-                $name === 'referer' => self::url($value),
+                $name === 'referer' => $normalizer->string(self::url($value), self::MAX_HEADER_VALUE_BYTES),
                 preg_match(self::SENSITIVE_HEADER, $name) === 1, $normalizer->isSensitiveKey($name) => Redactor::MASK,
                 default => $normalizer->string($value, self::MAX_HEADER_VALUE_BYTES),
             };

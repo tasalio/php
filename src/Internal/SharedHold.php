@@ -114,7 +114,7 @@ final class SharedHold
             return;
         }
         // Written beside it under a name nobody could have made a link at, and moved into place: a reader never sees half a file.
-        $temporary = is_dir(\dirname($path)) ? @tempnam(\dirname($path), 'tasalio-hold') : false;
+        $temporary = @is_dir(\dirname($path)) ? @tempnam(\dirname($path), 'tasalio-hold') : false;
         if ($temporary !== false && (@file_put_contents($temporary, json_encode($all)) === false || !@rename($temporary, $path))) {
             @unlink($temporary);
         }

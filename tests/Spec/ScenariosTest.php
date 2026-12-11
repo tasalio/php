@@ -61,7 +61,7 @@ final class ScenariosTest extends TestCase
     /** @var array<string, mixed> the result of a close started with `await: false`, per client */
     private array $closing = [];
 
-    /** @var list<array{url: string, headers: array<string, string>}> */
+    /** @var list<array{url: string, headers: array<mixed>}> */
     private array $hostRequests = [];
 
     /** @var list<string> */
@@ -528,7 +528,8 @@ final class ScenariosTest extends TestCase
             // What the HTTP client integrations do around each outgoing request.
             $url = \is_string($args[0] ?? null) ? $args[0] : '';
             $span = $client->openSpan('GET', ['kind' => Span::CLIENT, 'attributes' => ['http.request.method' => 'GET', 'url.full' => $url, 'server.address' => (string) parse_url($url, \PHP_URL_HOST)]]);
-            $this->hostRequests[] = ['url' => $url, 'headers' => $client->outgoingHeaders($url, $span)];
+            $given = \is_array($args[1] ?? null) ? $args[1] : [];
+            $this->hostRequests[] = ['url' => $url, 'headers' => [...$given, ...$client->outgoingHeaders($url, $span, $given)]];
             $span->setAttribute('http.response.status_code', 200)->end();
 
             return null;

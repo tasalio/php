@@ -19,7 +19,8 @@
         "log(mixed $level, mixed $message, mixed $attributes = [], mixed $options = []): void",
         "startSpan(mixed $name, mixed $work, mixed $options = []): mixed",
         "openSpan(mixed $name, mixed $options = []): Tasalio\\Span",
-        "outgoingHeaders(mixed $url, ?Tasalio\\Span $span = null): array",
+        "outgoingHeaders(mixed $url, ?Tasalio\\Span $span = null, mixed $headers = []): array",
+        "traceMeta(): string",
         "scopeFromRequest(mixed $request = null): Tasalio\\Scope",
         "startRequest(mixed $request = []): Tasalio\\Span",
         "setRoute(mixed $route): void",
@@ -113,6 +114,7 @@
         "traceparent(): string"
     ],
     "Tasalio\\Symfony\\TasalioBundle": [
+        "build(Symfony\\Component\\DependencyInjection\\ContainerBuilder $container): void",
         "configure(Symfony\\Component\\Config\\Definition\\Configurator\\DefinitionConfigurator $definition): void",
         "prependExtension(Symfony\\Component\\DependencyInjection\\Loader\\Configurator\\ContainerConfigurator $container, Symfony\\Component\\DependencyInjection\\ContainerBuilder $builder): void",
         "loadExtension(array $config, Symfony\\Component\\DependencyInjection\\Loader\\Configurator\\ContainerConfigurator $container, Symfony\\Component\\DependencyInjection\\ContainerBuilder $builder): void",

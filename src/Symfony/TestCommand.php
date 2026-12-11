@@ -11,7 +11,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 use Tasalio\Client;
 use Tasalio\Internal\SelfTest;
 
-/** @internal wired up by the bundle or the service provider */
+/** @internal */
 final class TestCommand extends Command
 {
     public function __construct(private readonly Client $client)

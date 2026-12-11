@@ -19,7 +19,7 @@ use Tasalio\Span;
 /**
  * Each DBAL 4 query a span, with its text and literals masked. Registered when DBAL 4 is installed.
  *
- * @internal wired up by the bundle or the service provider
+ * @internal
  */
 final class TracingDbalMiddleware implements Middleware
 {
@@ -48,11 +48,27 @@ final class TracingDbalMiddleware implements Middleware
         }
     }
 
+    /**
+     * @internal a statement's span, only inside a recorded request, message or command, never a worker's polling between them
+     *
+     * @param array<array-key, mixed> $params the connection's
+     *
+     * @return \Closure(string): Span
+     */
+    public static function opener(Client $client, array $params): \Closure
+    {
+        $system = \is_string($params['driver'] ?? null) ? preg_replace('/^pdo_/', '', $params['driver']) : 'other_sql';
+
+        return static fn (string $sql): Span => $client->guard(static function () use ($client, $system, $sql): Span {
+            $root = $client->scope()->root();
+
+            return $root !== null && $root->recording && !$root->isEnded() ? $client->openSpan(Sql::operation($sql), ['kind' => Span::CLIENT, 'attributes' => Sql::attributes((string) $system, $sql)]) : Span::none();
+        }, Span::none());
+    }
+
     public function wrap(Driver $driver): Driver
     {
-        $client = $this->client;
-
-        return new class($driver, $client) extends AbstractDriverMiddleware {
+        return new class($driver, $this->client) extends AbstractDriverMiddleware {
             public function __construct(Driver $driver, private readonly Client $client)
             {
                 parent::__construct($driver);
@@ -60,16 +76,7 @@ final class TracingDbalMiddleware implements Middleware
 
             public function connect(array $params): Connection
             {
-                $system = \is_string($params['driver'] ?? null) ? preg_replace('/^pdo_/', '', $params['driver']) : 'other_sql';
-                $client = $this->client;
-                // Only inside a recorded request, message or command, never a worker's polling between them.
-                $open = static fn (string $sql): Span => $client->guard(static function () use ($client, $system, $sql): Span {
-                    $root = $client->scope()->root();
-
-                    return $root !== null && $root->recording && !$root->isEnded() ? $client->openSpan(Sql::operation($sql), ['kind' => Span::CLIENT, 'attributes' => Sql::attributes((string) $system, $sql)]) : Span::none();
-                }, Span::none());
-
-                return new class(parent::connect($params), $open) extends AbstractConnectionMiddleware {
+                return new class(parent::connect($params), TracingDbalMiddleware::opener($this->client, $params)) extends AbstractConnectionMiddleware {
                     /** @param \Closure(string): Span $open */
                     public function __construct(Connection $connection, private readonly \Closure $open)
                     {

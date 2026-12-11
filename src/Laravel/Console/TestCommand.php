@@ -8,7 +8,7 @@ use Illuminate\Console\Command;
 use Tasalio\Client;
 use Tasalio\Internal\SelfTest;
 
-/** @internal wired up by the bundle or the service provider */
+/** @internal */
 final class TestCommand extends Command
 {
     protected $signature = 'tasalio:test {--json : Print the answer as JSON}';

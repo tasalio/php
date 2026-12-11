@@ -57,7 +57,7 @@ final class ExceptionBuilder
         while ($current !== null && \count($chain) < Limits::MAX_EXCEPTIONS && !$seen->offsetExists($current)) {
             $seen->offsetSet($current, null);
             $exception = [
-                'type' => Bytes::truncate($current::class, Limits::MAX_TYPE_BYTES),
+                'type' => Bytes::truncate(self::type($current), Limits::MAX_TYPE_BYTES),
                 'value' => self::wide($current->getMessage(), Limits::MAX_MESSAGE_BYTES),
                 'stack' => $this->stack($current->getTrace(), $current->getFile(), $current->getLine()),
             ];
@@ -130,20 +130,10 @@ final class ExceptionBuilder
         return $first['type'].'|'.$first['value'].'|'.($crash['file'] ?? '').'|'.($crash['line'] ?? '').'|';
     }
 
-    /**
-     * The unit error sampling hashes on: one issue, across occurrences.
-     *
-     * @param list<WireException> $exceptions
-     */
-    public static function issueKey(array $exceptions): string
+    /** An anonymous class's name carries a NUL byte and the path it was declared at. */
+    public static function type(\Throwable $error): string
     {
-        $first = $exceptions[0] ?? null;
-        if ($first === null) {
-            return '';
-        }
-        $crash = $first['stack'] === [] ? null : $first['stack'][\count($first['stack']) - 1];
-
-        return $first['type'].'|'.($crash['file'] ?? '').'|'.($crash['line'] ?? '');
+        return explode("\0", $error::class, 2)[0];
     }
 
     /**

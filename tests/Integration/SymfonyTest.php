@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Tasalio\Tests\Integration;
 
+use Doctrine\DBAL\Configuration;
+use Doctrine\DBAL\Driver\Middleware;
+use Doctrine\DBAL\DriverManager;
 use Monolog\Logger;
 use PHPUnit\Framework\TestCase;
 use Symfony\Bundle\FrameworkBundle\Console\Application;
@@ -17,9 +20,16 @@ use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigura
 use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\EventDispatcher\EventDispatcherInterface;
 use Symfony\Component\HttpClient\MockHttpClient;
+use Symfony\Component\HttpClient\Response\MockResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Kernel;
+use Symfony\Component\Mailer\Envelope as MailEnvelope;
+use Symfony\Component\Mailer\Event\MessageEvent;
+use Symfony\Component\Mailer\Exception\TransportException;
+use Symfony\Component\Mailer\SentMessage;
+use Symfony\Component\Mailer\Transport\AbstractTransport;
+use Symfony\Component\Mailer\Transport\NullTransport;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\Event\WorkerMessageFailedEvent;
 use Symfony\Component\Messenger\Event\WorkerMessageReceivedEvent;
@@ -28,6 +38,7 @@ use Symfony\Component\Messenger\Exception\HandlerFailedException;
 use Symfony\Component\Messenger\MessageBusInterface;
 use Symfony\Component\Messenger\Transport\Receiver\ReceiverInterface;
 use Symfony\Component\Messenger\Worker;
+use Symfony\Component\Mime\Email;
 use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
 use Symfony\Component\Scheduler\Event\FailureEvent;
 use Symfony\Component\Scheduler\Event\PostRunEvent;
@@ -115,6 +126,127 @@ final class SymfonyTest extends TestCase
         $attribute = fn (int $kind, string $key): array => array_map(static fn (array $s): ?string => Wire::attribute($s, $key), array_values(array_filter($this->transport->spans(), static fn (array $s): bool => $s['kind'] === $kind)));
         self::assertSame(['/orders/{id}', '/'], $attribute(Span::SERVER, 'url.path'));
         self::assertSame(['https://api.example.com/v1/charges/*'], $attribute(Span::CLIENT, 'url.full'));
+    }
+
+    public function testA404AndAnExceptionAListenerTurnsIntoARedirectAreNoIssue(): void
+    {
+        foreach (['/missing', '/private'] as $path) {
+            $request = Request::create($path);
+            $response = $this->kernel->handle($request);
+            $this->kernel->terminate($request, $response);
+            self::assertSame($path === '/missing' ? 404 : 302, $response->getStatusCode());
+        }
+        $this->client()->flush();
+
+        self::assertSame([], $this->transport->records('/v1/errors', 'errors'));
+    }
+
+    public function testAMistypedCommandIsNoIssue(): void
+    {
+        $application = new Application($this->kernel);
+        $application->setAutoExit(false);
+        $application->run(new \Symfony\Component\Console\Input\ArrayInput(['command' => 'tasalio:tset']), new \Symfony\Component\Console\Output\NullOutput());
+        $this->client()->flush();
+
+        self::assertSame([], $this->transport->records('/v1/errors', 'errors'));
+    }
+
+    public function testScopedClientsAreTracedAndTimeoutsAndUnreadBodiesAreHandled(): void
+    {
+        self::assertInstanceOf(TracingHttpClient::class, $this->kernel->getContainer()->get('test.scoped_client'));
+
+        $client = $this->client();
+        $client->startRequest(['path' => '/']);
+        $http = new TracingHttpClient(new MockHttpClient([new MockResponse(['', 'body']), new MockResponse(['body'])]), $client);
+        $slow = $http->request('GET', 'https://api.internal/slow');
+        foreach ($http->stream($slow, 0.0) as $chunk) {
+            if ($chunk->isTimeout()) {
+                break;
+            }
+        }
+        unset($slow);
+        $http->request('GET', 'https://api.internal/unread')->getStatusCode();
+        $client->endRequest(200);
+        $client->flush();
+
+        self::assertCount(2, array_filter($this->transport->spans(), static fn (array $s): bool => $s['kind'] === Span::CLIENT));
+    }
+
+    public function testMailIsASpanWithoutAddressesAndAQueuedMessageIsNot(): void
+    {
+        $dispatcher = $this->kernel->getContainer()->get('event_dispatcher');
+        self::assertInstanceOf(EventDispatcherInterface::class, $dispatcher);
+        $failing = new class($dispatcher) extends AbstractTransport {
+            protected function doSend(SentMessage $message): void
+            {
+                throw new TransportException('550 no such user ada@example.com');
+            }
+
+            public function __toString(): string
+            {
+                return 'failing://';
+            }
+        };
+        $email = static fn (): Email => (new Email())->from('shop@example.com')->to('ada@example.com')->subject('hi')->text('hello');
+
+        $client = $this->client();
+        $client->startRequest(['path' => '/']);
+        $queued = $email();
+        $dispatcher->dispatch(new MessageEvent($queued, MailEnvelope::create($queued), 'null://', true));
+        (new NullTransport($dispatcher))->send($email());
+        try {
+            $failing->send($email());
+            self::fail('the transport did not throw');
+        } catch (TransportException) {
+        }
+        $client->endRequest(200);
+        $client->flush();
+
+        $mail = array_values(array_filter($this->transport->spans(), static fn (array $s): bool => $s['name'] === 'mail.send'));
+        self::assertSame([0, 2], array_map(static fn (array $s): mixed => Wire::get($s, 'status', 'code'), $mail));
+        self::assertSame([Span::CLIENT, Span::CLIENT], array_column($mail, 'kind'));
+        self::assertStringNotContainsString('ada@', (string) json_encode($mail));
+    }
+
+    public function testDbalQueriesAreSpansWithTheirLiteralsMasked(): void
+    {
+        $middleware = $this->kernel->getContainer()->get('test.dbal');
+        self::assertInstanceOf(Middleware::class, $middleware);
+        $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], (new Configuration())->setMiddlewares([$middleware]));
+
+        $client = $this->client();
+        $client->startRequest(['path' => '/']);
+        $connection->executeStatement('CREATE TABLE people (name TEXT)');
+        $connection->executeStatement("INSERT INTO people VALUES ('ada')");
+        self::assertSame('ada', $connection->executeQuery('SELECT name FROM people WHERE name = ?', ['ada'])->fetchOne());
+        $client->endRequest(200);
+        $client->flush();
+
+        $queries = array_values(array_filter($this->transport->spans(), static fn (array $s): bool => $s['kind'] === Span::CLIENT));
+        self::assertSame(['CREATE', 'INSERT', 'SELECT'], array_column($queries, 'name'));
+        self::assertSame('INSERT INTO people VALUES (?)', Wire::attribute($queries[1], 'db.query.text'));
+    }
+
+    public function testARouteWhosePathCannotBeRebuiltIsNamedByTheRoute(): void
+    {
+        foreach (['/files/a/b.txt', '/pairs/7/7'] as $path) {
+            $request = Request::create($path);
+            $this->kernel->terminate($request, $this->kernel->handle($request));
+        }
+
+        self::assertSame(['GET files', 'GET pairs'], array_column(array_values(array_filter($this->transport->spans(), static fn (array $s): bool => $s['kind'] === Span::SERVER)), 'name'));
+    }
+
+    public function testTheTwigFunctionPrintsTheTraceMetaInsideARequestOnly(): void
+    {
+        $twig = new \Twig\Environment(new \Twig\Loader\ArrayLoader(['page' => '{{ tasalio_meta() }}']));
+        $twig->addExtension(new \Tasalio\Symfony\TwigExtension($this->client()));
+        self::assertSame('', $twig->render('page'));
+
+        $this->client()->startRequest(['headers' => ['baggage' => 'tasalio.device_id=d"1']]);
+        self::assertMatchesRegularExpression('/^<meta name="traceparent" content="00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]">$/', $twig->render('page'));
+        $this->client()->startRequest(['headers' => ['baggage' => 'tasalio.device_id=d<1>']]);
+        self::assertStringNotContainsString('<1>', $twig->render('page'));
     }
 
     public function testAMessengerFailureIsUnhandledWhetherOrNotItWillBeRetried(): void
@@ -220,15 +352,19 @@ final class SymfonyTest extends TestCase
         $subscriber->scheduledFailed(new FailureEvent($schedule, $hourly, new SyncOrders(), new \DomainException('the warehouse is closed')));
         $subscriber->scheduled(new PreRunEvent($schedule, $often, new SyncOrders()));
         $subscriber->scheduled(new PreRunEvent($schedule, $nightly, new BrokenMessage()));
+        $jittered = new MessageContext('default', 'd', new \Symfony\Component\Scheduler\Trigger\JitterTrigger(self::trigger('0 4 * * *')), $at, $at->modify('+1 day'));
+        $cron = new \Symfony\Component\Scheduler\Messenger\ServiceCallMessage('app.reports', 'weekly');
+        $subscriber->scheduled(new PreRunEvent($schedule, $jittered, new \Symfony\Component\Messenger\Message\RedispatchMessage($cron)));
         $this->client()->flush();
 
         $sent = $this->checkIns();
-        self::assertSame([['nightly-reports', 'start'], ['nightly-reports', 'ok'], ['syncorders', 'start'], ['syncorders', 'fail']], array_map(static fn (array $c): array => [$c['handle'] ?? null, $c['status'] ?? null], $sent));
+        self::assertSame([['nightly-reports', 'start'], ['nightly-reports', 'ok'], ['syncorders', 'start'], ['syncorders', 'fail'], ['weekly-reports', 'start']], array_map(static fn (array $c): array => [$c['handle'] ?? null, $c['status'] ?? null], $sent));
         self::assertSame(['schedule' => '30 3 * * *', 'timezone' => 'Europe/Amsterdam'], $sent[0]['monitor'] ?? null);
         self::assertSame(['interval_seconds' => 3600], $sent[2]['monitor'] ?? null);
         self::assertSame([$sent[0]['runId'] ?? 0, $sent[2]['runId'] ?? 0], [$sent[1]['runId'] ?? 1, $sent[3]['runId'] ?? 1]);
         self::assertIsInt($sent[1]['durationMs'] ?? null);
         self::assertSame('DomainException: the warehouse is closed', $sent[3]['output'] ?? null);
+        self::assertSame(['weekly-reports', 'start', ['schedule' => '0 4 * * *', 'timezone' => 'Europe/Amsterdam']], [$sent[4]['handle'] ?? null, $sent[4]['status'] ?? null, $sent[4]['monitor'] ?? null]);
     }
 
     public function testTheFormLoginPasswordParameterIsRedactedByItsExactName(): void
@@ -361,16 +497,28 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         return new Response('order '.$id);
     }
 
+    public function private(): never
+    {
+        throw new AccessDenied();
+    }
+
+    public function ok(): Response
+    {
+        return new Response('ok');
+    }
+
     protected function configureContainer(ContainerConfigurator $container): void
     {
-        $container->extension('framework', ['test' => true, 'http_method_override' => false, 'handle_all_throwables' => true, 'php_errors' => ['log' => false], 'messenger' => [
+        $container->extension('framework', ['http_client' => ['scoped_clients' => ['api.client' => ['base_uri' => 'https://api.internal']]], 'test' => true, 'http_method_override' => false, 'handle_all_throwables' => true, 'php_errors' => ['log' => false], 'messenger' => [
             'transports' => ['async' => ['dsn' => 'in-memory://', 'retry_strategy' => ['max_retries' => 0]]],
             'routing' => [BrokenMessage::class => 'async'],
         ]]);
         $container->extension('security', ['firewalls' => ['main' => ['form_login' => ['password_parameter' => '_magic_word']]]]);
-        $container->extension('tasalio', ['key' => 'tsl_sk_symfony', 'enabled' => true, 'heartbeats' => [NightlyReports::class => 'nightly-reports', SyncOrders::class => null], 'options' => ['autoFlush' => false, 'heartbeats' => true]]);
+        $container->extension('tasalio', ['key' => 'tsl_sk_symfony', 'enabled' => true, 'heartbeats' => [NightlyReports::class => 'nightly-reports', SyncOrders::class => null, 'app.reports::weekly' => 'weekly-reports'], 'options' => ['autoFlush' => false, 'heartbeats' => true]]);
         $container->services()->set('test.transport', RecordingTransport::class)->factory([self::class, 'transport']);
         $container->services()->alias('test.subscriber', TasalioSubscriber::class)->public();
+        $container->services()->alias('test.scoped_client', 'api.client')->public();
+        $container->services()->set(DeniedListener::class)->tag('kernel.event_listener', ['event' => 'kernel.exception', 'priority' => 1]);
         $container->services()->alias('test.bus', 'messenger.default_bus')->public();
         $container->services()->alias('test.receiver', 'messenger.transport.async')->public();
         $container->services()->set(BrokenHandler::class)->tag('messenger.message_handler');
@@ -383,6 +531,9 @@ final class TestKernel extends Kernel implements CompilerPassInterface
         $options = $client->getArgument(0);
         \assert(\is_array($options));
         $client->replaceArgument(0, ['transport' => new Reference('test.transport')] + $options);
+        foreach (array_keys($container->findTaggedServiceIds('doctrine.middleware')) as $id) {
+            $container->setAlias('test.dbal', $id)->setPublic(true);
+        }
     }
 
     public static function transport(): RecordingTransport
@@ -393,11 +544,29 @@ final class TestKernel extends Kernel implements CompilerPassInterface
     protected function configureRoutes(RoutingConfigurator $routes): void
     {
         $routes->add('order', '/orders/{id}')->controller('kernel::order');
+        $routes->add('private', '/private')->controller('kernel::private');
+        $routes->add('files', '/files/{path}')->requirements(['path' => '.+'])->controller('kernel::ok');
+        $routes->add('pairs', '/pairs/{a}/{b}')->controller('kernel::ok');
     }
 }
 
 final class BrokenMessage
 {
+}
+
+final class AccessDenied extends \RuntimeException
+{
+}
+
+/** What the security bundle's exception listener does with an access denied to a visitor. */
+final class DeniedListener
+{
+    public function __invoke(\Symfony\Component\HttpKernel\Event\ExceptionEvent $event): void
+    {
+        if ($event->getThrowable() instanceof AccessDenied) {
+            $event->setResponse(new \Symfony\Component\HttpFoundation\RedirectResponse('/login'));
+        }
+    }
 }
 
 final class NightlyReports

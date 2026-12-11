@@ -81,9 +81,10 @@ final class ResponsePolicy
         }
 
         // A bad key is configuration, not a transient failure. Buffering against a key that will
-        // never work is a memory leak that never drains.
+        // never work is a memory leak that never drains. Only ingest's own envelope says so: a proxy
+        // or a load balancer in front of it refuses too, and that passes.
         if ($status === 401 || $status === 403) {
-            return new Decision(Decision::SHUTDOWN, 0, $code);
+            return \is_string($payload['error'] ?? null) ? new Decision(Decision::SHUTDOWN, 0, $code) : new Decision(Decision::RETRY, 0, $code);
         }
 
         // THE BATCH WAS NOT STORED. Treating 503 as success loses data. A 408 is a proxy that gave up

@@ -179,7 +179,8 @@ final class Scope
      */
     public function setUserId(mixed $userId): void
     {
-        $this->userId = $this->idFrom('userId', $userId, Ids::validUserId(...), $this->userId);
+        // An unusable id clears the user: keeping the last one would credit this person's work to them.
+        $this->userId = $this->idFrom('userId', $userId, Ids::validUserId(...), null);
     }
 
     /**

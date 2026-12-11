@@ -73,6 +73,17 @@ final class SharedHoldTest extends TestCase
         self::assertCount(1, $up->requests);
     }
 
+    public function testAServerErrorWithoutRetryAfterHoldsTheNextRequest(): void
+    {
+        $failing = new RecordingTransport();
+        $failing->respond(500, ['message' => 'internal_error']);
+        self::assertFalse($this->flushOne($failing, 'tsl_sk_one'));
+
+        $next = new RecordingTransport();
+        self::assertFalse($this->flushOne($next, 'tsl_sk_one'));
+        self::assertSame([], $next->requests);
+    }
+
     public function testAStoreThatCannotBeReadIsNoHoldAndAHoldEnds(): void
     {
         $hold = new SharedHold('https://in.example', 'tsl_sk_one', $this->directory);

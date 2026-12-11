@@ -32,8 +32,8 @@ final class Ids
     }
 
     /**
-     * A user id the server accepts: a non-empty, non-blocked string of at most 255 characters. An
-     * integer is an id too (a primary key usually is one), and so is a Stringable.
+     * A user id the server accepts: a non-empty, non-blocked string of valid UTF-8 and at most 255
+     * bytes. An integer is an id too (a primary key usually is one), and so is a Stringable.
      */
     public static function validUserId(mixed $value): ?string
     {
@@ -42,7 +42,7 @@ final class Ids
             return null;
         }
         $id = trim($value);
-        if (self::isBlocked($id) || (\strlen($id) > 255 && preg_match_all('/./su', $id) > 255)) {
+        if (self::isBlocked($id) || \strlen($id) > 255 || preg_match('//u', $id) !== 1) {
             return null;
         }
 

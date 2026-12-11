@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Tasalio\Symfony;
 
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
+use Symfony\Component\DependencyInjection\Compiler\CompilerPassInterface;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
-use Symfony\Component\DependencyInjection\ContainerInterface;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
+use Symfony\Component\DependencyInjection\Reference;
+use Symfony\Component\HttpClient\AsyncDecoratorTrait;
 use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
 use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
@@ -18,13 +20,36 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
 
 /**
  * Errors from the kernel and the console, a span for each request, command and Messenger message,
- * HttpClient calls and DBAL queries as their children, trace and identity carried to workers on a
+ * HttpClient calls, DBAL queries and mail as their children, trace and identity carried to workers on a
  * stamp, Scheduler heartbeats, the `tasalio.monolog_handler` service, and the signed-in user, read
  * from the security token when something is captured.
  */
-final class TasalioBundle extends AbstractBundle
+final class TasalioBundle extends AbstractBundle implements CompilerPassInterface
 {
     protected string $extensionAlias = 'tasalio';
+
+    public function build(ContainerBuilder $container): void
+    {
+        parent::build($container);
+        $container->addCompilerPass($this);
+    }
+
+    /**
+     * `http_client` and every scoped client: each is its own service over the transport.
+     *
+     * @internal
+     */
+    public function process(ContainerBuilder $container): void
+    {
+        if (!interface_exists(HttpClientInterface::class) || !trait_exists(AsyncDecoratorTrait::class)) {
+            return;
+        }
+        foreach (array_keys($container->findTaggedServiceIds('http_client.client')) as $id) {
+            $container->register('.tasalio.'.$id, TracingHttpClient::class)
+                ->setDecoratedService($id)
+                ->setArguments([new Reference('.inner'), new Reference(Client::class)]);
+        }
+    }
 
     public function configure(DefinitionConfigurator $definition): void
     {
@@ -38,7 +63,7 @@ final class TasalioBundle extends AbstractBundle
                 ->scalarNode('service')->defaultNull()->end()
                 ->scalarNode('proxy')->defaultValue('%env(default::TASALIO_PROXY)%')->info('An HTTP proxy for sending; PHP-FPM hides HTTPS_PROXY from cURL by default')->end()
                 ->scalarNode('ca_bundle')->defaultNull()->info('A PEM file of extra CAs to trust')->end()
-                ->floatNode('traces_sample_rate')->defaultValue(1.0)->end()
+                ->floatNode('traces_sample_rate')->defaultNull()->end()
                 ->arrayNode('trace_propagation_targets')->scalarPrototype()->end()->end()
                 ->arrayNode('ignore_paths')->scalarPrototype()->end()->defaultValue(['/_wdt', '/_profiler'])->end()
                 ->scalarNode('log_level')->defaultValue('info')->info('The lowest Monolog level sent; false sends no logs')->end()
@@ -65,7 +90,7 @@ final class TasalioBundle extends AbstractBundle
                 return;
             }
         }
-        $builder->prependExtensionConfig('monolog', ['handlers' => ['tasalio' => ['type' => 'service', 'id' => 'tasalio.monolog_handler', 'channels' => ['!event']]]]);
+        $builder->prependExtensionConfig('monolog', ['handlers' => ['tasalio' => ['type' => 'service', 'id' => 'tasalio.monolog_handler', 'channels' => ['!event', '!deprecation']]]]);
     }
 
     /**
@@ -77,7 +102,8 @@ final class TasalioBundle extends AbstractBundle
         $options = array_filter([
             'key' => $config['key'],
             'host' => $config['host'],
-            'enabled' => $enabled === null ? $builder->getParameter('kernel.environment') !== 'test' : $enabled,
+            // Unset, the client reads TASALIO_ENABLED; the test environment is off unless that says otherwise.
+            'enabled' => $enabled ?? ($builder->getParameter('kernel.environment') === 'test' ? '%env(bool:default:tasalio.off:TASALIO_ENABLED)%' : null),
             'environment' => $config['environment'],
             'release' => $config['release'],
             'service' => $config['service'],
@@ -88,6 +114,7 @@ final class TasalioBundle extends AbstractBundle
             'projectRoot' => '%kernel.project_dir%',
         ], static fn (mixed $v): bool => $v !== null);
         $options = array_replace($options, \is_array($config['options']) ? $config['options'] : []);
+        $builder->setParameter('tasalio.off', false);
 
         $services = $container->services();
         $services->set(Client::class)
@@ -103,13 +130,13 @@ final class TasalioBundle extends AbstractBundle
         $services->set(TestCommand::class)
             ->args([service(Client::class)])
             ->tag('console.command', ['command' => 'tasalio:test']);
-        if (interface_exists(HttpClientInterface::class) && trait_exists(\Symfony\Component\HttpClient\AsyncDecoratorTrait::class)) {
-            $services->set(TracingHttpClient::class)
-                ->decorate('http_client', null, 0, ContainerInterface::IGNORE_ON_INVALID_REFERENCE)
-                ->args([service('.inner'), service(Client::class)]);
+        if (class_exists(\Twig\Extension\AbstractExtension::class)) {
+            $services->set(TwigExtension::class)
+                ->args([service(Client::class)])
+                ->tag('twig.extension');
         }
-        if (class_exists(\Doctrine\DBAL\Driver\Middleware\AbstractDriverMiddleware::class) && !interface_exists('Doctrine\DBAL\Driver\ServerInfoAwareConnection')) {
-            $services->set(TracingDbalMiddleware::class)
+        if (class_exists(\Doctrine\DBAL\Driver\Middleware\AbstractDriverMiddleware::class)) {
+            $services->set(interface_exists('Doctrine\DBAL\Driver\ServerInfoAwareConnection') ? TracingDbal3Middleware::class : TracingDbalMiddleware::class)
                 ->args([service(Client::class)])
                 ->tag('doctrine.middleware');
         }
@@ -127,9 +154,10 @@ final class TasalioBundle extends AbstractBundle
                 if ($user === null) {
                     return null;
                 }
-                $id = method_exists($user, 'getId') ? $user->getId() : $user->getUserIdentifier();
+                // Never getUserIdentifier(): it is usually the email address.
+                $id = method_exists($user, 'getId') ? $user->getId() : null;
 
-                return \is_string($id) || \is_int($id) ? $id : null;
+                return \is_string($id) || \is_int($id) ? $id : ($id instanceof \Stringable ? (string) $id : null);
             };
         }
 

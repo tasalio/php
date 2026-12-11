@@ -1,9 +1,9 @@
 {
   "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
-  "spec": "1.5.1",
+  "spec": "1.6.0",
   "lib": "tasalio-php",
   "runtimes": ["server"],
-  "capabilities": ["common", "server", "otlp", "heartbeats", "scheduler"],
+  "capabilities": ["common", "server", "otlp", "heartbeats", "scheduler", "propagation"],
   "skipped": {
     "a framework proxy is sent as its type name": "PHP frameworks have no context-local proxy: Laravel's facades are static classes, and request() returns the request itself",
     "key: a Rails filter_parameters string matches as a substring": "no Rails adapter in a PHP SDK",

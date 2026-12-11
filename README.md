@@ -61,7 +61,7 @@ php artisan tasalio:test
 `tasalio:install` writes `TASALIO_KEY` to `.env` and adds the `tasalio` channel to `LOG_STACK`. The service provider is discovered on its own. Out of the box:
 
 - Exceptions Laravel reports go to Tasalio, with the request, the route and the signed-in user (session, Sanctum or Passport), read when the error happens.
-- Every request, queued job, command and scheduled task is a span; queries and `Http::` calls are spans inside it. A job continues the trace and identity of the request that queued it, through Laravel's Context.
+- Every request, queued job, command and scheduled task is a span; queries, `Http::` calls, mail and notifications are spans inside it, never with an address. A job that fails or times out ends as a failed span. A job continues the trace and identity of the request that queued it, through Laravel's Context.
 - `Log::…` lines go out with the user and the trace when `tasalio` is in the log stack. `Log::error('…', ['exception' => $e])` is also reported as an error, once.
 - Livewire updates are named after their component and method.
 - `->tasalioMonitor()` on a scheduled task checks each run in to a heartbeat named after the task (or `->tasalioMonitor('nightly-reports')`), created from the task's own schedule and time zone. A failed run sends its exit code and the end of its output. `TASALIO_HEARTBEATS=all` checks in every scheduled task, each named after itself.
@@ -94,7 +94,7 @@ tasalio:
 `php bin/console tasalio:test` checks the setup. Out of the box:
 
 - Kernel and console exceptions are reported (4xx HTTP exceptions are not), with the user from the security token, read when the error happens.
-- Every request, command and Messenger message is a span; `HttpClient` calls and DBAL 4 queries are spans inside it. A message carries the trace and identity of whoever dispatched it on a `TasalioStamp`.
+- Every request, command and Messenger message is a span; `HttpClient` calls, DBAL 3 and 4 queries and mail sent now (not queued) are spans inside it, never with an address. A message carries the trace and identity of whoever dispatched it on a `TasalioStamp`.
 - Monolog sends to Tasalio through the `tasalio.monolog_handler` service, added to Monolog's handlers on its own (`log_level: false` turns that off).
 - `heartbeats: { App\Message\SendReports: nightly-reports }` checks each Scheduler run of that message in to that heartbeat, created from the trigger's schedule. `~` names it after the class. `TASALIO_HEARTBEATS=all` checks in every Scheduler message, by its class name.
 - The form login's `password_parameter` is a redacted key.
@@ -120,6 +120,8 @@ $tasalio->withHeartbeat('nightly-sync', fn () => sync(), ['monitor' => ['schedul
 
 Nothing is sent while a web request runs: what was captured goes out after the response, from the framework's terminate step or at shutdown after `fastcgi_finish_request()`. CLI scripts and workers send once `flushAt` records or `flushIntervalMs` have built up. `flush()` sends now, and tries again at once what the SDK's own backoff holds back, though never inside a wait the server asked for; `close()` sends and stops. Both are bounded by `shutdownTimeoutMs`.
 
+A server-rendered page continues its request's trace in the browser: put `<?= $tasalio->traceMeta() ?>` in its `<head>`, or `@tasalioMeta` in Blade, or `{{ tasalio_meta() }}` in Twig.
+
 Sign-out: call `$tasalio->reset()` so the next events are not the previous user's. Each request and job already starts with a fresh scope.
 
 ### Heartbeats
@@ -130,7 +132,7 @@ Consent belongs to the browser SDK, which never sets its cookies without it. On 
 
 ## Worker runtimes, FPM and serverless
 
-- **Octane (Swoole, RoadRunner, FrankenPHP), FrankenPHP worker mode, Symfony Runtime workers, Messenger and queue workers**: the Laravel and Symfony integrations start a fresh scope for every request, job, message, task and tick, send what each captured once it ends, and never read a user from an earlier one. A sync job or `Artisan::call` inside a request nests: the request carries on with its own scope after it.
+- **Octane (Swoole, RoadRunner, FrankenPHP), FrankenPHP worker mode, Symfony Runtime workers, Messenger and queue workers**: the Laravel and Symfony integrations start a fresh scope for every request, job, message, task and tick, send what each captured once it ends, and never read a user from an earlier one. A sync job or `Artisan::call` inside a request nests: the request carries on with its own scope after it. Swoole coroutines that serve several requests at once in one worker share one scope; run Octane with one request per worker at a time.
 - **Plain PHP in a worker loop**: per request, `$span = $tasalio->startRequest(['method' => …, 'path' => …, 'headers' => getallheaders()])`, then `$tasalio->endRequest($status)` and `$tasalio->flush()` after the response is out.
 - **PHP-FPM** sends after `fastcgi_finish_request()`, so the visitor never waits. FPM's `clear_env = yes` (the default) hides the process environment, `HTTPS_PROXY` and the release variables included: set them in `.env`, the framework config or the pool's `env[…]` lines.
 - **Forks** (`pcntl_fork`, Laravel's fork concurrency driver): the child starts with an empty queue and its own connection; the parent keeps what it held.

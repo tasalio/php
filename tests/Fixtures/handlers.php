@@ -26,6 +26,12 @@ if ($mode === 'previous') {
     });
 }
 
+if ($mode === 'rethrowing-previous') {
+    set_exception_handler(static function (Throwable $error): void {
+        throw $error;
+    });
+}
+
 if ($mode === 'narrow-previous' || $mode === 'undeclared-previous') {
     // An application handler registered for one level, which also stops PHP's own handling of it.
     set_error_handler(static function (int $type, string $message, string $file, int $line): bool {
@@ -55,6 +61,7 @@ function fail_deep(): never
 switch ($mode) {
     case 'exception':
     case 'previous':
+    case 'rethrowing-previous':
     case 'two-clients':
         fail_deep();
 

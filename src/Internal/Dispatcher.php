@@ -22,8 +22,9 @@ use Tasalio\Version;
  * when that is reached is the oldest span, then the oldest log, then the oldest event, and an error
  * only when nothing else is left (spec 16.1).
  *
- * Synchronous, and it never sleeps: a hold or a backoff is a time before which nothing in those
- * categories is sent, and a flush during it answers false at once. A deadline bounds a whole flush,
+ * Synchronous. A hold or a backoff is a time before which nothing in those categories is sent, and
+ * a flush during it answers false at once; only an OTLP 429 or 5xx is retried after a short pause
+ * inside the flush. A deadline bounds a whole flush,
  * which is how `close()` and the shutdown flush keep their promise about time.
  *
  * What `flush()` answers: true only when every record that was queued when it started was accepted
@@ -47,6 +48,8 @@ final class Dispatcher
     private const MAX_OTLP_REQUEST_BYTES = 1_000_000;
     /** The longest a wait the server asked for holds logs and spans. */
     private const MAX_OTLP_HOLD_SECONDS = 60;
+    /** A 403 on OTLP: a monthly cap, a full disk or a key without the scope, none of which a retry an hour later costs. */
+    private const OTLP_FORBIDDEN_HOLD_SECONDS = 3600;
     /** Retries of one OTLP request inside one flush, each after a short wait. */
     private const OTLP_INLINE_RETRIES = 2;
     /** How long the rest waits for a host that did not answer. */
@@ -365,6 +368,18 @@ final class Dispatcher
                     }
                 }
 
+                if ($otlp && $delivery['status'] === 403) {
+                    $this->hold(self::OTLP_CATEGORIES, self::OTLP_FORBIDDEN_HOLD_SECONDS);
+                    $this->logger->warn("the server refused logs and traces ({$decision->code}); they are held for an hour, and other records still go");
+
+                    return ['kind' => 'retry'];
+                }
+                if ($otlp && $delivery['status'] === 401) {
+                    $this->stopOtlp($decision->code, $delivery['status']);
+
+                    return ['kind' => 'stop'];
+                }
+
                 switch ($decision->action) {
                     case Decision::DROP:
                         $this->succeeded($categories);
@@ -475,8 +490,9 @@ final class Dispatcher
                             return ['kind' => 'answered', 'accepted' => []];
                         }
                         // The first answer that says "not stored" is retried by the next flush; a second
-                        // one, a wait the server asked for, or no answer at all backs off.
-                        if ($network || $wait > 0 || $attempts > 1) {
+                        // one, a wait the server asked for, or no answer at all backs off. Under FPM the
+                        // next flush is the next request's, which counts from one again: it waits too.
+                        if ($network || $wait > 0 || $attempts > 1 || $this->shared !== null) {
                             $this->hold($categories, $wait, floor: true, local: $delivery['retryAfter'] === 0);
                         }
                         if ($network) {

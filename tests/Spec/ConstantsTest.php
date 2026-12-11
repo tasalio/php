@@ -12,6 +12,7 @@ use Tasalio\Internal\LogRecord;
 use Tasalio\Internal\Privacy;
 use Tasalio\Internal\Redactor;
 use Tasalio\Internal\Traits;
+use Tasalio\Version;
 
 /**
  * Every number and list the SDK enforces, against the published contract. A value that drifts
@@ -79,6 +80,11 @@ final class ConstantsTest extends TestCase
         self::assertSame($otlp['maxBodyTextBytes'], LogRecord::MAX_BODY_BYTES);
         self::assertSame($otlp['maxNameBytes'], LogRecord::MAX_NAME_BYTES);
         self::assertSame($otlp['maxDepth'], LogRecord::MAX_DEPTH);
+    }
+
+    public function testTheSpecVersionIsTheVendoredOne(): void
+    {
+        self::assertSame(trim((string) file_get_contents(__DIR__.'/../../spec/VERSION')), Version::SPEC);
     }
 
     public function testRedactionMirrorsTheContract(): void

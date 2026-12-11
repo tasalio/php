@@ -28,7 +28,7 @@ final class LogsDeliveryTest extends TestCase
         return [
             '200' => ['logs-ok', true, []],
             '200 with partialSuccess' => ['logs-partial', false, ['warning: [tasalio] the server rejected 2 of 3 record(s) on /v1/logs: too old']],
-            '403' => ['logs-forbidden', false, ['error: [tasalio] the key was refused for logs and traces (forbidden); no more logs or spans will be sent. They need the secret key (tsl_sk_…)']],
+            '403' => ['logs-forbidden', false, ['warning: [tasalio] the server refused logs and traces (forbidden); they are held for an hour, and other records still go']],
             '429 with a day of Retry-After' => ['logs-limited', false, ['warning: [tasalio] the server asked for less on /v1/logs (monthly_cap_exceeded); sending is paused']],
         ];
     }

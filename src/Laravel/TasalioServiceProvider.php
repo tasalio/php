@@ -23,19 +23,30 @@ use Illuminate\Contracts\Http\Kernel as HttpKernel;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Application as Foundation;
 use Illuminate\Foundation\Exceptions\Handler;
+use Illuminate\Foundation\Http\Kernel as FoundationKernel;
 use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Log\Context\Repository as Context;
+use Illuminate\Mail\Events\MessageSending;
+use Illuminate\Mail\Events\MessageSent;
+use Illuminate\Mail\Message as MailMessage;
+use Illuminate\Notifications\Events\NotificationFailed;
+use Illuminate\Notifications\Events\NotificationSending;
+use Illuminate\Notifications\Events\NotificationSent;
 use Illuminate\Queue\Events\JobExceptionOccurred;
+use Illuminate\Queue\Events\JobFailed;
 use Illuminate\Queue\Events\JobProcessed;
 use Illuminate\Queue\Events\JobProcessing;
+use Illuminate\Queue\Events\JobTimedOut;
 use Illuminate\Queue\Events\Looping;
 use Illuminate\Queue\Events\WorkerStopping;
 use Illuminate\Routing\Events\RouteMatched;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\ServiceProvider;
+use Illuminate\View\Compilers\BladeCompiler;
 use Monolog\Logger;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
+use Symfony\Component\HttpFoundation\Response;
 use Tasalio\Client;
 use Tasalio\Internal\Heartbeats;
 use Tasalio\Internal\Privacy;
@@ -46,7 +57,7 @@ use Tasalio\Span;
 
 /**
  * Discovered by Laravel on its own: errors from the exception handler, a span for each request,
- * job, command and scheduled task, queries and outgoing HTTP calls as their children, the `tasalio`
+ * job, command and scheduled task, queries, outgoing HTTP calls, mail and notifications as their children, the `tasalio`
  * log channel, and the user Laravel has signed in, read when something is captured.
  *
  * One client per process, built in register(). Nothing here holds the application: under Octane each
@@ -70,6 +81,12 @@ final class TasalioServiceProvider extends ServiceProvider
 
     private bool $reporting = false;
 
+    /** @var \WeakMap<\Throwable, true> what failed a job or a scheduled task, reported to the handler after its unit ended */
+    private \WeakMap $workFailures;
+
+    /** @var \WeakMap<object, float> when a mail message or a notification started sending */
+    private \WeakMap $sending;
+
     public function register(): void
     {
         $this->mergeConfigFrom(__DIR__.'/../../config/tasalio.php', 'tasalio');
@@ -79,12 +96,16 @@ final class TasalioServiceProvider extends ServiceProvider
         $this->app->alias(Client::class, 'tasalio');
 
         if (!\is_array($config->get('logging.channels.tasalio'))) {
-            $config->set('logging.channels.tasalio', ['driver' => 'tasalio', 'level' => env('LOG_LEVEL', 'debug')]);
+            $default = $config->get('logging.default');
+            $level = (\is_string($default) ? $config->get("logging.channels.{$default}.level") : null) ?? $config->get('logging.channels.single.level');
+            $config->set('logging.channels.tasalio', ['driver' => 'tasalio', 'level' => \is_string($level) ? $level : 'debug']);
         }
     }
 
     public function boot(): void
     {
+        $this->workFailures = new \WeakMap();
+        $this->sending = new \WeakMap();
         $this->publishes([__DIR__.'/../../config/tasalio.php' => $this->app->configPath('tasalio.php')], 'tasalio-config');
         if ($this->app->runningInConsole()) {
             $this->commands([Console\InstallCommand::class, Console\TestCommand::class]);
@@ -93,6 +114,9 @@ final class TasalioServiceProvider extends ServiceProvider
         // Not static: Laravel binds a driver's closure to its log manager.
         Log::extend('tasalio', fn (Application $app, array $config): Logger => new Logger('tasalio', [new TasalioHandler($client, \is_string($config['level'] ?? null) ? $config['level'] : 'debug')]));
 
+        $this->callAfterResolving('blade.compiler', static function (BladeCompiler $blade): void {
+            $blade->directive('tasalioMeta', static fn (): string => '<?php echo app(\\'.Client::class.'::class)->traceMeta(); ?>');
+        });
         $this->callAfterResolving(ExceptionHandler::class, function (ExceptionHandler $handler): void {
             if ($this->reporting || !$handler instanceof Handler) {
                 return;
@@ -102,7 +126,7 @@ final class TasalioServiceProvider extends ServiceProvider
             $handler->reportable(function (\Throwable $error): void {
                 $this->client->guard(function () use ($error): void {
                     $context = self::app()->make(Context::class)->all();
-                    $this->client->captureException($error, ['mechanism' => $this->unit()?->kind === Span::CONSUMER ? 'job' : 'framework', 'handled' => false, 'context' => $context === [] ? [] : ['laravel' => $context]]);
+                    $this->client->captureException($error, ['mechanism' => isset($this->workFailures[$error]) || $this->unit()?->kind === Span::CONSUMER ? 'job' : 'framework', 'handled' => false, 'context' => $context === [] ? [] : ['laravel' => $context]]);
                 });
             });
         });
@@ -118,15 +142,18 @@ final class TasalioServiceProvider extends ServiceProvider
         };
 
         $kernel = $this->app->make(HttpKernel::class);
-        if ($on('requests') && method_exists($kernel, 'prependMiddleware')) {
+        if ($kernel instanceof FoundationKernel) {
             $kernel->prependMiddleware(TraceRequests::class);
+            // The kernel runs these last, after the terminating callbacks and defer(): what those do belongs to the request.
+            $kernel->whenRequestLifecycleIsLongerThan(-\INF, fn (mixed $start, mixed $request, mixed $response) => $this->client->guard(function () use ($response): void {
+                $this->client->endRequest($response instanceof Response ? $response->getStatusCode() : 200);
+                $this->client->sendQueued();
+            }));
+        }
+        if ($on('requests')) {
             $listen(RouteMatched::class, function (RouteMatched $event): void {
                 $this->client->setRoute(TraceRequests::route($event->request, $event->route));
             });
-        }
-        // After the response, the terminating callbacks and defer(): what they capture goes out too.
-        if (method_exists($kernel, 'whenRequestLifecycleIsLongerThan')) {
-            $kernel->whenRequestLifecycleIsLongerThan(-\INF, fn () => $this->client->sendQueued());
         }
         // Octane ticks and tasks run between requests, in the same worker.
         foreach (['TaskReceived', 'TickReceived'] as $name) {
@@ -145,6 +172,28 @@ final class TasalioServiceProvider extends ServiceProvider
         if ($on('http_client') && class_exists(HttpFactory::class)) {
             $this->app->make(HttpFactory::class)->globalMiddleware(fn (callable $handler): callable => $this->traceHttp($handler));
         }
+        if ($on('mail')) {
+            $listen(MessageSending::class, function (MessageSending $event): void {
+                // The transport sends a clone of the Symfony message; Laravel's own message is in both events.
+                if (($event->data['message'] ?? null) instanceof MailMessage) {
+                    $this->sending[$event->data['message']] = microtime(true);
+                }
+            });
+            $listen(MessageSent::class, function (MessageSent $event): void {
+                $this->sent('mail.send', $event->data['message'] ?? null);
+            });
+        }
+        if ($on('notifications')) {
+            $listen(NotificationSending::class, function (NotificationSending $event): void {
+                $this->sending[$event->notification] = microtime(true);
+            });
+            $listen(NotificationSent::class, function (NotificationSent $event): void {
+                $this->sent('notification.send', $event->notification, $event->channel);
+            });
+            $listen(NotificationFailed::class, function (NotificationFailed $event): void {
+                $this->sent('notification.send', $event->notification, $event->channel, 'failed');
+            });
+        }
         if ($on('commands')) {
             $listen(CommandStarting::class, function (CommandStarting $event): void {
                 $name = (string) $event->command;
@@ -154,17 +203,18 @@ final class TasalioServiceProvider extends ServiceProvider
                 }
             });
             $listen(CommandFinished::class, function (CommandFinished $event): void {
-                if (end($this->units) !== false && end($this->units)['name'] === 'command:'.$event->command) {
-                    if ($event->exitCode !== 0) {
-                        $this->unit()?->setError("exit code {$event->exitCode}");
-                    }
+                $this->endUnitNamed('command:'.$event->command, $event->exitCode !== 0 ? "exit code {$event->exitCode}" : null);
+            });
+        }
+        $this->monitorSchedule($listen, $on('scheduler'));
+        // A command that throws never sends CommandFinished: whatever is still open ends with the process.
+        $this->app->terminating(function (): void {
+            $this->client->guard(function (): void {
+                while ($this->units !== []) {
                     $this->endUnit();
                 }
             });
-        }
-        if ($on('scheduler')) {
-            $this->monitorSchedule($listen);
-        }
+        });
     }
 
     private static function app(): Container
@@ -238,6 +288,32 @@ final class TasalioServiceProvider extends ServiceProvider
         $this->units[] = ['name' => $name, 'span' => $this->client->startUnit($spanName, ['kind' => $kind] + $options)];
     }
 
+    private function unitAt(string $name): ?int
+    {
+        for ($at = \count($this->units) - 1; $at >= 0; --$at) {
+            if ($this->units[$at]['name'] === $name) {
+                return $at;
+            }
+        }
+
+        return null;
+    }
+
+    /** Ends the innermost unit called $name, and every unit opened inside it that never ended. */
+    private function endUnitNamed(string $name, ?string $error = null): void
+    {
+        $at = $this->unitAt($name);
+        if ($at === null) {
+            return;
+        }
+        if ($error !== null) {
+            $this->units[$at]['span']->setError($error);
+        }
+        while (\count($this->units) > $at) {
+            $this->endUnit();
+        }
+    }
+
     /** Sent once the outermost unit ends: a sync job inside a request leaves sending to the request. */
     private function endUnit(): void
     {
@@ -252,8 +328,7 @@ final class TasalioServiceProvider extends ServiceProvider
 
     /**
      * What a job carries rides in Laravel's Context, hidden from logs, and is read when it runs. A failed
-     * job is reported here only when the app's handler would report it (`dontReport`, `shouldReport`):
-     * the worker reports it to the handler only after the job's unit has ended.
+     * job is captured when the worker reports it to the handler, after the job's unit has ended.
      *
      * @param \Closure(string, \Closure): void $listen
      */
@@ -271,29 +346,22 @@ final class TasalioServiceProvider extends ServiceProvider
             $this->client->setTags(['job' => $name, 'job.attempts' => $event->job->attempts()]);
         });
         $listen(JobExceptionOccurred::class, function (JobExceptionOccurred $event): void {
-            if ($this->reports($event->exception)) {
-                $this->client->captureException($event->exception, ['mechanism' => 'job', 'handled' => false]);
-            }
-            $this->unit()?->setError($event->exception->getMessage());
-            $this->endJob();
+            $this->workFailures[$event->exception] = true;
+            $this->endUnitNamed('job', $event->exception->getMessage());
         });
-        $listen(JobProcessed::class, fn () => $this->endJob());
+        // A job that called fail() itself, or ran out of attempts: the worker reports nothing when it threw nothing.
+        $listen(JobFailed::class, function (JobFailed $event): void {
+            $this->workFailures[$event->exception] = true;
+            $at = $this->unitAt('job');
+            if ($at !== null) {
+                $this->units[$at]['span']->setError($event->exception->getMessage());
+            }
+        });
+        // The worker kills itself next, without running shutdown functions: the job ends and is sent now.
+        $listen(JobTimedOut::class, fn () => $this->endUnitNamed('job', 'timed out'));
+        $listen(JobProcessed::class, fn () => $this->endUnitNamed('job'));
         $listen(Looping::class, fn () => $this->client->sendQueued());
         $listen(WorkerStopping::class, fn () => $this->client->sendQueued());
-    }
-
-    private function endJob(): void
-    {
-        if (end($this->units) !== false && end($this->units)['name'] === 'job') {
-            $this->endUnit();
-        }
-    }
-
-    private function reports(\Throwable $error): bool
-    {
-        $handler = self::app()->make(ExceptionHandler::class);
-
-        return $handler->shouldReport($error);
     }
 
     /** Queries and calls are traced inside a request, job or command that is recorded, never a worker's polling between them. */
@@ -327,6 +395,24 @@ final class TasalioServiceProvider extends ServiceProvider
         $span->end();
     }
 
+    /** A mail message or notification that finished sending, as a span from when it started. Never its addresses. */
+    private function sent(string $name, mixed $sending, mixed $channel = null, ?string $error = null): void
+    {
+        if (!\is_object($sending) || !isset($this->sending[$sending])) {
+            return;
+        }
+        $start = $this->sending[$sending];
+        unset($this->sending[$sending]);
+        if (!$this->recording()) {
+            return;
+        }
+        $span = $this->client->openSpan($name, ['kind' => Span::CLIENT, 'start' => $start, 'attributes' => \is_string($channel) ? ['notification.channel' => $channel, 'notification.name' => $sending::class] : []]);
+        if ($error !== null) {
+            $span->setError($error);
+        }
+        $span->end();
+    }
+
     /** The trace headers go out on every call; a span is made only when the request is recorded. */
     private function traceHttp(callable $handler): callable
     {
@@ -339,7 +425,7 @@ final class TasalioServiceProvider extends ServiceProvider
                     'url.full' => Privacy::url((string) $uri),
                     'server.address' => $uri->getHost(),
                 ]]) : null;
-                foreach ($client->outgoingHeaders((string) $uri, $span) as $name => $value) {
+                foreach ($client->outgoingHeaders((string) $uri, $span, $request->getHeaders()) as $name => $value) {
                     $request = $request->withHeader($name, $value);
                 }
 
@@ -386,7 +472,7 @@ final class TasalioServiceProvider extends ServiceProvider
      *
      * @param \Closure(string, \Closure): void $listen
      */
-    private function monitorSchedule(\Closure $listen): void
+    private function monitorSchedule(\Closure $listen, bool $units): void
     {
         $client = $this->client;
         /** @var \WeakMap<ScheduledEvent, true> $monitored */
@@ -437,6 +523,12 @@ final class TasalioServiceProvider extends ServiceProvider
                     ] + ($began > 0 ? ['durationMs' => (hrtime(true) - $began) / 1e6] : []));
                 });
         });
+        $listen(ScheduledTaskFailed::class, function (ScheduledTaskFailed $event): void {
+            $this->workFailures[$event->exception] = true;
+        });
+        if (!$units) {
+            return;
+        }
         $listen(CommandStarting::class, function (CommandStarting $event) use ($monitored): void {
             if (!$this->client->options()->everyScheduledJob || !str_starts_with((string) $event->command, 'schedule:')) {
                 return;
@@ -451,24 +543,10 @@ final class TasalioServiceProvider extends ServiceProvider
             $this->startUnit('task', $event->task->description ?: $event->task->getSummaryForDisplay(), Span::INTERNAL);
         });
         $listen(ScheduledTaskFinished::class, function (ScheduledTaskFinished $event): void {
-            if (($event->task->exitCode ?? 0) !== 0) {
-                $this->unit()?->setError('exit code '.$event->task->exitCode);
-            }
-            $this->endTask();
+            $this->endUnitNamed('task', ($event->task->exitCode ?? 0) !== 0 ? 'exit code '.$event->task->exitCode : null);
         });
         $listen(ScheduledTaskFailed::class, function (ScheduledTaskFailed $event): void {
-            if ($this->reports($event->exception)) {
-                $this->client->captureException($event->exception, ['mechanism' => 'job', 'handled' => false]);
-            }
-            $this->unit()?->setError($event->exception->getMessage());
-            $this->endTask();
+            $this->endUnitNamed('task', $event->exception->getMessage());
         });
-    }
-
-    private function endTask(): void
-    {
-        if (end($this->units) !== false && end($this->units)['name'] === 'task') {
-            $this->endUnit();
-        }
     }
 }

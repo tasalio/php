@@ -15,6 +15,7 @@ use OpenTelemetry\SDK\Trace\SpanProcessor\SimpleSpanProcessor;
 use OpenTelemetry\SDK\Trace\TracerProvider;
 use PHPUnit\Framework\TestCase;
 use Tasalio\Client;
+use Tasalio\Internal\Sql;
 use Tasalio\OpenTelemetry\IdentityLogRecordProcessor;
 use Tasalio\OpenTelemetry\IdentitySpanProcessor;
 use Tasalio\Tests\Support\RecordingTransport;
@@ -32,6 +33,13 @@ final class TracingTest extends TestCase
         $this->transport = new RecordingTransport();
 
         return new Client(['key' => 'tsl_sk_test', 'transport' => $this->transport, 'autoFlush' => false, 'logger' => static function (): void {}]);
+    }
+
+    public function testQueryLiteralsAreMaskedPastCommentsAndByTheDatabasesOwnQuoting(): void
+    {
+        self::assertSame('SELECT * FROM t /* it\'s */ WHERE a = ? AND b = ? AND c = ?', Sql::mask("SELECT * FROM t /* it's */ WHERE a = 'secret' AND b = 1e10 AND c = -3.5", 'postgresql'));
+        self::assertSame('SELECT "col2" FROM t WHERE x = ? AND y = ?', Sql::mask("SELECT \"col2\" FROM t WHERE x = 'a\\' AND y = 'b'", 'postgresql'));
+        self::assertSame('SELECT `t1`.a FROM t1 WHERE a = ? AND b = ? # it\'s'."\n".' AND c = ?', Sql::mask("SELECT `t1`.a FROM t1 WHERE a = 'x\\'y' AND b = \"str\" # it's\n AND c = 2", 'mysql'));
     }
 
     public function testABotsRequestIsNotTracedAndItsErrorsStillAre(): void
@@ -109,7 +117,7 @@ final class TracingTest extends TestCase
                 $root = $tracer->spanBuilder('request')->startSpan();
                 // Authentication runs inside the request, after its root span started.
                 if ($user !== null) {
-                    $client->scopeFromRequest(['X-Tasalio-Device-Id' => "dev-{$user}", 'X-Tasalio-Session-Id' => "ses-{$user}"]);
+                    $client->scopeFromRequest(['baggage' => "tasalio.device_id=dev-{$user},tasalio.session_id=ses-{$user}"]);
                     $client->setUser(['id' => $user]);
                 }
                 $tracer->spanBuilder('query')->setParent($root->storeInContext(\OpenTelemetry\Context\Context::getRoot()))->startSpan()->end();

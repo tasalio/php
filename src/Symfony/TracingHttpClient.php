@@ -18,15 +18,19 @@ use Tasalio\Span;
 /**
  * Each request a span, and the trace and identity on those to `tracePropagationTargets`.
  *
- * @internal wired up by the bundle or the service provider
+ * @internal
  */
 final class TracingHttpClient implements HttpClientInterface, ResetInterface
 {
     use AsyncDecoratorTrait;
 
+    /** @var \WeakMap<ResponseInterface, object> what ends a response's span when the response is let go, its body unread */
+    private \WeakMap $unread;
+
     public function __construct(HttpClientInterface $client, private readonly Client $tasalio)
     {
         $this->client = $client;
+        $this->unread = new \WeakMap();
     }
 
     /**
@@ -42,7 +46,7 @@ final class TracingHttpClient implements HttpClientInterface, ResetInterface
                 'url.full' => Privacy::url($url),
                 'server.address' => (string) parse_url($url, \PHP_URL_HOST),
             ]]) : null;
-            $headers = $tasalio->outgoingHeaders($url, $span);
+            $headers = $tasalio->outgoingHeaders($url, $span, $options['headers'] ?? []);
             if ($headers !== []) {
                 $options['headers'] = array_replace(\is_array($options['headers'] ?? null) ? $options['headers'] : [], $headers);
             }
@@ -53,7 +57,12 @@ final class TracingHttpClient implements HttpClientInterface, ResetInterface
             return $this->client->request($method, $url, $options);
         }
 
-        return new AsyncResponse($this->client, $method, $url, $options, static function (ChunkInterface $chunk, AsyncContext $context) use ($span): \Generator {
+        $response = new AsyncResponse($this->client, $method, $url, $options, static function (ChunkInterface $chunk, AsyncContext $context) use ($span): \Generator {
+            if ($chunk->isTimeout() || $chunk->getInformationalStatus() !== null) {
+                yield $chunk;
+
+                return;
+            }
             try {
                 if ($chunk->isFirst()) {
                     $status = $context->getStatusCode();
@@ -72,5 +81,18 @@ final class TracingHttpClient implements HttpClientInterface, ResetInterface
             }
             yield $chunk;
         });
+        // A response whose body is never read ends its span when it is let go.
+        $this->unread[$response] = new class($span) {
+            public function __construct(private readonly Span $span)
+            {
+            }
+
+            public function __destruct()
+            {
+                $this->span->end();
+            }
+        };
+
+        return $response;
     }
 }

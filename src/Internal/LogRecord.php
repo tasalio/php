@@ -260,7 +260,7 @@ final class LogRecord
     private static function exception(\Throwable $error): array
     {
         return [
-            'exception.type' => self::type($error),
+            'exception.type' => ExceptionBuilder::type($error),
             'exception.message' => Bytes::truncate($error->getMessage(), self::MAX_VALUE_BYTES + Redactor::SLACK_BYTES),
             'exception.stacktrace' => self::stacktrace($error),
         ];
@@ -271,7 +271,7 @@ final class LogRecord
     {
         $text = '';
         for ($i = 0, $current = $error; $current !== null && $i < self::MAX_CAUSES; $current = $current->getPrevious(), ++$i) {
-            $text .= ($i > 0 ? "\nCaused by: " : '').self::type($current).': '.Bytes::truncate($current->getMessage(), self::MAX_VALUE_BYTES).' in '.$current->getFile().':'.$current->getLine();
+            $text .= ($i > 0 ? "\nCaused by: " : '').ExceptionBuilder::type($current).': '.Bytes::truncate($current->getMessage(), self::MAX_VALUE_BYTES).' in '.$current->getFile().':'.$current->getLine();
             foreach ($current->getTrace() as $n => $call) {
                 if (\strlen($text) > self::MAX_LONG_VALUE_BYTES) {
                     break 2;
@@ -282,12 +282,6 @@ final class LogRecord
         }
 
         return Bytes::truncate($text, self::MAX_LONG_VALUE_BYTES + Redactor::SLACK_BYTES);
-    }
-
-    /** An anonymous class's name carries a NUL byte and the path it was declared at. */
-    private static function type(\Throwable $error): string
-    {
-        return explode("\0", $error::class, 2)[0];
     }
 
     /**

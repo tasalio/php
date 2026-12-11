@@ -124,7 +124,10 @@ final class Handlers
         self::dispatch('exception', ['error' => $error]);
 
         if (self::$previousException !== null) {
+            // A previous handler that throws it on ends the script with this same exception.
+            self::$rethrown = true;
             (self::$previousException)($error);
+            self::$rethrown = false;
 
             return;
         }
@@ -139,7 +142,8 @@ final class Handlers
     {
         // error_reporting() is what the application asked for, and what `@` lowers for one call.
         if ((error_reporting() & $type) !== 0) {
-            $trace = \array_slice(debug_backtrace(\DEBUG_BACKTRACE_IGNORE_ARGS), 2);
+            // A notice or a deprecation becomes a breadcrumb, which needs no stack.
+            $trace = ($type & self::REPORTED) !== 0 ? \array_slice(debug_backtrace(\DEBUG_BACKTRACE_IGNORE_ARGS), 2) : [];
             self::dispatch('error', ['type' => $type, 'message' => $message, 'file' => $file, 'line' => $line, 'trace' => $trace]);
         }
 

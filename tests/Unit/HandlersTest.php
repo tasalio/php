@@ -56,6 +56,14 @@ final class HandlersTest extends TestCase
         self::assertCount(1, self::errors($sent));
     }
 
+    public function testAnExceptionHandlerThatThrowsItOnIsReportedOnce(): void
+    {
+        [$code, , $sent] = $this->runScript('rethrowing-previous');
+
+        self::assertSame($this->baselineExitCode('rethrowing-previous'), $code);
+        self::assertCount(1, self::errors($sent));
+    }
+
     public function testEveryClientThatAskedReportsTheSameCrashOnce(): void
     {
         $second = $this->tempFile();

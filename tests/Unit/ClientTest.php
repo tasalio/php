@@ -6,6 +6,7 @@ namespace Tasalio\Tests\Unit;
 
 use PHPUnit\Framework\TestCase;
 use Tasalio\Client;
+use Tasalio\Heartbeat;
 use Tasalio\Internal\ExceptionBuilder;
 use Tasalio\Tests\Support\FakeClock;
 use Tasalio\Tests\Support\RecordingTransport;
@@ -184,13 +185,155 @@ final class ClientTest extends TestCase
         self::assertSame(['method' => 'GET', 'url' => 'https://example.com/a', 'headers' => ['user-agent' => 'curl/8']], $errors[0]['request'] ?? null);
     }
 
-    public function testHeadersWithNoValueAreNotAnId(): void
+    public function testRepeatedBaggageAndCookieHeadersAreJoinedAndNoOtherHeaderIsAnId(): void
     {
         $client = $this->client(new RecordingTransport());
-        $scope = $client->scopeFromRequest(['X-Tasalio-Device-Id' => [], 'x-tasalio-session-id' => [null, 'later'], 'HTTP_X_TASALIO_DEVICE_ID' => ['device-1']]);
+        $scope = $client->scopeFromRequest(['Baggage' => [], 'baggage' => [null, 'vendor=1'], 'HTTP_BAGGAGE' => ['tasalio.device_id=device-1'], 0 => 'Cookie: a=1', 'cookie' => ['tsl_ses="ses-1.1700000000"'], 'X-Tasalio-Device-Id' => 'other']);
 
         self::assertSame('device-1', $scope->deviceId());
-        self::assertNull($scope->sessionId());
+        self::assertSame('ses-1', $scope->sessionId());
+        self::assertNull($client->scopeFromRequest(['X-Tasalio-Device-Id' => 'device-2'])->deviceId());
+    }
+
+    public function testAnUnusableBaggageIdFallsBackToTheCookie(): void
+    {
+        $scope = $this->client(new RecordingTransport())->scopeFromRequest(['baggage' => 'tasalio.device_id=no%20spaces', 'cookie' => 'tsl_did=device-3']);
+
+        self::assertSame('device-3', $scope->deviceId());
+    }
+
+    public function testATraceparentWithVersionFfOrTrailingJunkStartsAFreshTrace(): void
+    {
+        $client = $this->client(new RecordingTransport());
+        foreach (['ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01', '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-junk'] as $header) {
+            self::assertNotSame('0af7651916cd43dd8448eb211c80319c', $client->scopeFromRequest(['traceparent' => $header])->trace()->id);
+        }
+        self::assertSame('0af7651916cd43dd8448eb211c80319c', $client->scopeFromRequest(['traceparent' => '01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-later'])->trace()->id);
+    }
+
+    public function testARefusalWithoutIngestsEnvelopeKeepsTheQueue(): void
+    {
+        $transport = new RecordingTransport();
+        $client = $this->client($transport);
+        $transport->respond(403, null, [], '/v1/batch');
+        $client->track('kept');
+        self::assertFalse($client->flush());
+        self::assertTrue($client->flush());
+
+        self::assertSame(['kept', 'kept'], array_column(array_merge(...array_map(static fn (array $r): array => \is_array($r['body']['batch'] ?? null) ? $r['body']['batch'] : [], $transport->requests)), 'name'));
+    }
+
+    public function testAnUnusableUserIdClearsTheUserAndIdsAreCountedInBytes(): void
+    {
+        $client = $this->client(new RecordingTransport());
+        $client->setUser('alice');
+        $client->setUser('null');
+        self::assertNull($client->scope()->userId());
+
+        $client->identify('bob');
+        $client->identify(str_repeat('é', 128));
+        self::assertNull($client->scope()->userId(), '256 bytes');
+        $client->identify("\xC3\x28");
+        self::assertNull($client->scope()->userId(), 'invalid UTF-8');
+    }
+
+    public function testAnAnonymousClassIsSentAsItsParentWithoutItsPathAndTheRefererIsRedacted(): void
+    {
+        $transport = new RecordingTransport();
+        $client = $this->client($transport);
+        $client->scope()->setRequest(['method' => 'GET', 'url' => '/', 'headers' => ['Referer' => 'https://app.example.com/api_key:abcdefgh?b=1', 'User-Agent' => 'curl/8']]);
+        $client->captureException(new class('anonymous') extends \RuntimeException {});
+        $client->flush();
+
+        $error = $transport->records('/v1/errors', 'errors')[0];
+        self::assertSame('RuntimeException@anonymous', Wire::get($error, 'exceptions', 0, 'type'));
+        self::assertSame('https://app.example.com/api_key:[Filtered]', Wire::get($error, 'request', 'headers', 'referer'));
+    }
+
+    public function testAHeartbeatRunIsAUnitAndOneTheProcessEndsInsideFails(): void
+    {
+        $transport = new RecordingTransport();
+        $client = $this->client($transport, ['heartbeats' => true]);
+        $client->withHeartbeat('nightly', static fn () => (new \ReflectionMethod($client, 'flushAtShutdown'))->invoke($client));
+        $client->flush();
+
+        $checkIns = array_column(array_values(array_filter($transport->requests, static fn (array $r): bool => $r['path'] === '/v1/check-ins')), 'body');
+        self::assertSame(['start', 'fail', 'ok'], array_column($checkIns, 'status'));
+        self::assertContains('nightly', array_column($transport->spans(), 'name'));
+    }
+
+    public function testAHeartbeatAfterAGapPingsOnce(): void
+    {
+        $beat = new Heartbeat(60.0, 0.0, static fn () => null);
+
+        self::assertTrue($beat->due(0.0));
+        self::assertTrue($beat->due(400.0));
+        self::assertFalse($beat->due(401.0));
+        self::assertTrue($beat->due(460.0));
+    }
+
+    public function testAnErrorKeepsTheCallersTimestampAndAMessageLevelIsMapped(): void
+    {
+        $transport = new RecordingTransport();
+        $client = $this->client($transport);
+        $at = new \DateTimeImmutable('-1 hour', new \DateTimeZone('UTC'));
+        $client->captureException(new \RuntimeException('retried job'), ['timestamp' => $at]);
+        $client->captureMessage('careful', 'warn');
+        $client->captureMessage('detail', 'debug');
+        $client->flush();
+
+        $errors = $transport->records('/v1/errors', 'errors');
+        self::assertSame($at->format('Y-m-d\TH:i:s.v\Z'), $errors[0]['timestamp'] ?? null);
+        self::assertSame(['error', 'warning', 'info'], array_column($errors, 'level'));
+    }
+
+    public function testAStormOfOneErrorDoesNotMuteAnother(): void
+    {
+        $transport = new RecordingTransport();
+        $client = $this->client($transport, ['dedupe' => false]);
+        for ($i = 0; $i < 200; ++$i) {
+            $client->captureException(new \RuntimeException('noisy'));
+        }
+        $client->captureException(new \LogicException('rare'));
+        $client->flush();
+
+        $values = array_map(static fn (array $e): mixed => Wire::get($e, 'exceptions', 0, 'value'), $transport->records('/v1/errors', 'errors'));
+        self::assertCount(100, array_keys($values, 'noisy', true));
+        self::assertContains('rare', $values);
+    }
+
+    public function testAnErrorWithAProtectedContextMethodIsStillSent(): void
+    {
+        $transport = new RecordingTransport();
+        $client = $this->client($transport);
+        $error = new class('protected context') extends \RuntimeException {
+            /** @return array<string, mixed> */
+            protected function context(): array
+            {
+                return ['never' => 'read'];
+            }
+        };
+
+        self::assertNotSame('', $client->captureException($error));
+    }
+
+    public function testEventsCarryTheTraceOfTheirUnitAndPagesGetItAsEscapedMeta(): void
+    {
+        $transport = new RecordingTransport();
+        $client = $this->client($transport);
+        self::assertSame('', $client->traceMeta());
+
+        $client->startRequest(['headers' => ['traceparent' => '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01', 'baggage' => 'tasalio.device_id=d1,tasalio.session_id=s1']]);
+        $client->track('checkout_started');
+        $meta = $client->traceMeta();
+        $client->endRequest();
+        $client->flush();
+
+        $event = $transport->records('/v1/batch', 'batch')[0];
+        self::assertSame('4bf92f3577b34da6a3ce929d0e0e4736', $event['trace_id'] ?? null);
+        self::assertIsString($event['span_id'] ?? null);
+        self::assertSame('<meta name="traceparent" content="00-4bf92f3577b34da6a3ce929d0e0e4736-'.$event['span_id'].'-01">'."\n".'<meta name="baggage" content="tasalio.device_id=d1,tasalio.session_id=s1">', $meta);
+        self::assertSame('', $client->traceMeta(), 'a page rendered after its request ended');
     }
 
     public function testAFrameworkSignInLinksTheUserToTheDeviceOnce(): void

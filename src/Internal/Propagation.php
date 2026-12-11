@@ -15,7 +15,8 @@ final class Propagation
 {
     /**
      * Header names lower-cased, from `getallheaders()`, a PSR-7 `getHeaders()` array, Symfony's
-     * `headers->all()` or `$_SERVER` (`HTTP_*`).
+     * `headers->all()` or `$_SERVER` (`HTTP_*`), or `Name: value` lines. A repeated `baggage` or
+     * `cookie` is joined; any other header keeps its first value.
      *
      * @return array<string, string>
      */
@@ -25,14 +26,32 @@ final class Propagation
             $request = $request->getHeaders();
         }
         $out = [];
-        foreach (Input::map($request) ?? [] as $name => $value) {
+        foreach (\is_array($request) ? $request : [] as $name => $values) {
+            if (\is_int($name)) {
+                if (!\is_string($values) || !str_contains($values, ':')) {
+                    continue;
+                }
+                [$name, $values] = explode(':', $values, 2);
+                $values = ltrim($values);
+            }
             $key = strtolower(str_replace('_', '-', $name));
             if (str_starts_with($key, 'http-')) {
                 $key = substr($key, 5);
             }
-            $value = Input::header($value);
-            if ($value !== null) {
-                $out[$key] = $value;
+            foreach (\is_array($values) ? $values : [$values] as $value) {
+                if (!\is_string($value)) {
+                    continue;
+                }
+                $join = match ($key) {
+                    'baggage' => ',',
+                    'cookie' => '; ',
+                    default => null,
+                };
+                if (!isset($out[$key])) {
+                    $out[$key] = $value;
+                } elseif ($join !== null) {
+                    $out[$key] .= $join.$value;
+                }
             }
         }
 
@@ -44,11 +63,12 @@ final class Propagation
      */
     public static function traceparent(?string $header): ?array
     {
-        if ($header === null || preg_match('/^[0-9a-f]{2}-((?!0{32})[0-9a-f]{32})-((?!0{16})[0-9a-f]{16})-([0-9a-f]{2})/', strtolower(trim($header)), $m) !== 1) {
+        // Version ff is invalid; version 00 has nothing after the flags, a later one may.
+        if ($header === null || preg_match('/^(?!ff)([0-9a-f]{2})-((?!0{32})[0-9a-f]{32})-((?!0{16})[0-9a-f]{16})-([0-9a-f]{2})(-.*)?$/s', strtolower(trim($header)), $m) !== 1 || ($m[1] === '00' && isset($m[5]))) {
             return null;
         }
 
-        return ['trace' => $m[1], 'span' => $m[2], 'sampled' => (hexdec($m[3]) & 1) === 1];
+        return ['trace' => $m[2], 'span' => $m[3], 'sampled' => (hexdec($m[4]) & 1) === 1];
     }
 
     /**
@@ -76,7 +96,7 @@ final class Propagation
         foreach (explode(';', Bytes::truncate($header ?? '', 8192)) as $cookie) {
             $pair = explode('=', $cookie, 2);
             if (\count($pair) === 2) {
-                $out[trim($pair[0])] = urldecode(trim($pair[1]));
+                $out[trim($pair[0])] = urldecode(trim(trim($pair[1]), '"'));
             }
         }
 

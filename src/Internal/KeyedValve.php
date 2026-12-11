@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace Tasalio\Internal;
 
 /**
- * One valve per key, so a single noisy kind of error cannot spend the whole budget. Bounded in how
- * many keys it remembers.
+ * One valve per key, so a single noisy kind of error cannot spend the whole budget. It remembers
+ * the keys seen most recently, up to a bound.
  *
  * @internal
  */
@@ -28,12 +28,13 @@ final class KeyedValve
 
     public function take(string $key): bool
     {
-        if (!isset($this->valves[$key])) {
-            if (\count($this->valves) >= $this->maxKeys) {
-                unset($this->valves[array_key_first($this->valves)]);
-            }
-            $this->valves[$key] = new Valve($this->perMinute, $this->now);
+        $valve = $this->valves[$key] ?? null;
+        // Least recently seen goes first.
+        unset($this->valves[$key]);
+        if ($valve === null && \count($this->valves) >= $this->maxKeys) {
+            unset($this->valves[array_key_first($this->valves)]);
         }
+        $this->valves[$key] = $valve ?? new Valve($this->perMinute, $this->now);
 
         return $this->valves[$key]->take();
     }

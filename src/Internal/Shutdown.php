@@ -20,6 +20,14 @@ final class Shutdown
 
     private static bool $signals = false;
 
+    /** Sends running now; a signal that arrives during one waits for it. */
+    private static int $sending = 0;
+
+    private static ?int $deferred = null;
+
+    /** @var (\Closure(int): void)|null */
+    private static ?\Closure $onSignal = null;
+
     /**
      * @param \Closure(object): void $flush   called with $client when the process shuts down
      * @param bool                   $signals also on SIGTERM and SIGINT, where the process can catch them
@@ -41,6 +49,30 @@ final class Shutdown
         if ($signals && !self::$signals) {
             self::$signals = true;
             self::catchSignals();
+        }
+    }
+
+    /**
+     * Runs a send. A SIGTERM or SIGINT that arrives meanwhile is acted on once it returns: acted on
+     * at once, its flush would find the send's records taken, and the process would end without them.
+     *
+     * @template T
+     *
+     * @param callable(): T $send
+     *
+     * @return T
+     */
+    public static function sending(callable $send): mixed
+    {
+        ++self::$sending;
+        try {
+            return $send();
+        } finally {
+            if (--self::$sending === 0 && self::$deferred !== null && self::$onSignal !== null) {
+                $signal = self::$deferred;
+                self::$deferred = null;
+                (self::$onSignal)($signal);
+            }
         }
     }
 
@@ -66,6 +98,11 @@ final class Shutdown
             return;
         }
         $handler = static function (int $signal) use (&$handler): void {
+            if (self::$sending > 0) {
+                self::$deferred = $signal;
+
+                return;
+            }
             self::flush();
             // A console framework installs its handler when a command starts and calls this one from it: the signal is the app's now.
             if (pcntl_signal_get_handler($signal) !== $handler) {
@@ -74,6 +111,7 @@ final class Shutdown
             pcntl_signal($signal, \SIG_DFL);
             posix_kill((int) getmypid(), $signal);
         };
+        self::$onSignal = $handler;
         foreach ([\SIGTERM, \SIGINT] as $signal) {
             if (pcntl_signal_get_handler($signal) === \SIG_DFL) {
                 pcntl_async_signals(true);

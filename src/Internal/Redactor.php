@@ -31,7 +31,7 @@ final class Redactor
     /** In the contract's order, which is observable where two patterns cover the same bytes: name => [pattern, replacement, check]. */
     public const PATTERNS = [
         'pem_private_key' => ['%-----BEGIN[A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----|[\s\S]*$)%D', '[Filtered]', null],
-        'url_userinfo' => ['%([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@%D', '$1[Filtered]@', null],
+        'url_userinfo' => ['%([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]*:[^/\s?#]*@%D', '$1[Filtered]@', null],
         'query_secret' => ['%([?&#;][^=&#\s]*(?:token|passw|pwd|secret|api[_-]?key|access[_-]?key|signature|credential|auth)[^=&#\s]*=|[?&#;](?:sig|key|code)=)[^&#\s"\'<>]+%iD', '$1[Filtered]', null],
         'assigned_secret' => ['%([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|token|private[_-]?key|credential)[A-Za-z0-9_.-]*["\']?[ \t]*[:=][ \t]*["\']?)([^\s"\',;&{}\[][^\s"\',;&{}]{3,})%iD', '$1[Filtered]', null],
         'jwt' => ['%\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*)?%D', '[Filtered]', null],
@@ -185,7 +185,9 @@ final class Redactor
     {
         [$found, $at] = $match[0];
         if ($check === 'credential') {
-            return strpbrk($match[2][0] ?? '', '0123456789._~+/=-') !== false;
+            $token = $match[2][0] ?? '';
+
+            return strpbrk($token, '0123456789._~+/=-') !== false || (preg_match('/^.+[A-Z]/', $token) === 1 && preg_match('/[a-z]/', $token) === 1);
         }
         if ($check === 'luhn') {
             $end = $at + \strlen($found);

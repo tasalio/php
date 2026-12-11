@@ -9,7 +9,7 @@ use Illuminate\Console\Command;
 /**
  * Writes the key to `.env` and adds the `tasalio` channel to the log stack.
  *
- * @internal wired up by the bundle or the service provider
+ * @internal
  */
 final class InstallCommand extends Command
 {

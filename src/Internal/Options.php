@@ -344,7 +344,7 @@ final class Options
             // `all` keeps the default, so development still sends nothing: only an explicit true overrides it.
             heartbeats: $everyScheduledJob ? $deployed : $bool('heartbeats', $deployed, 'TASALIO_HEARTBEATS'),
             everyScheduledJob: $everyScheduledJob,
-            tracePropagationTargets: $strings('tracePropagationTargets'),
+            tracePropagationTargets: array_values(array_filter(array_map(trim(...), $strings('tracePropagationTargets')), static fn (string $t): bool => $t !== '')),
             attachStacktrace: $bool('attachStacktrace', false),
             projectRoot: $text('projectRoot') !== '' ? rtrim($text('projectRoot'), '/\\') : self::projectRoot(),
             contextLines: $clampInt(isset($options['sourceContextLines']) ? 'sourceContextLines' : 'contextLines', 0, 20, 5),

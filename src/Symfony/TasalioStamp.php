@@ -9,7 +9,7 @@ use Symfony\Component\Messenger\Stamp\StampInterface;
 /**
  * The trace and identity a message carries to the worker that handles it.
  *
- * @internal wired up by the bundle or the service provider
+ * @internal
  */
 final class TasalioStamp implements StampInterface
 {

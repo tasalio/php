@@ -55,7 +55,39 @@ final class NestingTest extends TestCase
         $last = $client->startUnit('job');
         self::assertSame([], $client->scope()->tags());
         $last->end();
-        self::assertSame($last, $client->scope()->root());
+        self::assertNull($client->scope()->root());
+    }
+
+    public function testAnErrorBetweenJobsCarriesNothingFromTheLastJob(): void
+    {
+        $transport = new RecordingTransport();
+        $client = new Client(['key' => 'tsl_sk_nest', 'transport' => $transport, 'autoFlush' => false, 'logger' => static function (): void {}]);
+
+        $job = $client->startUnit('job');
+        $client->setUser('42');
+        $client->addBreadcrumb(['message' => 'charged the card']);
+        $job->end();
+        $client->captureException(new \RuntimeException('between jobs'));
+        self::assertTrue($client->flush());
+
+        $error = $transport->records('/v1/errors', 'errors')[0];
+        self::assertArrayNotHasKey('user_id', $error);
+        self::assertSame([], $error['breadcrumbs'] ?? []);
+        self::assertNotSame($job->traceId, $error['trace_id'] ?? null);
+    }
+
+    public function testUnitsNestedPastTheCapStillGiveBackTheScopeEachReplaced(): void
+    {
+        $client = new Client(['key' => 'tsl_sk_nest', 'transport' => new RecordingTransport(), 'autoFlush' => false, 'logger' => static function (): void {}]);
+
+        $units = [$client->startRequest()];
+        for ($i = 1; $i <= 20; ++$i) {
+            $units[] = $client->startUnit('unit '.$i);
+        }
+        for ($i = 20; $i > 4; --$i) {
+            $units[$i]->end();
+            self::assertSame($units[$i - 1], $client->scope()->root());
+        }
     }
 
     public function testAUnitThatNeverEndsDoesNotPileUpScopes(): void

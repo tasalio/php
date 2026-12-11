@@ -15,9 +15,9 @@ use Tasalio\Tests\Support\RecordingTransport;
 final class WorkerModeTest extends TestCase
 {
     private const REQUESTS = [
-        ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/checkout?coupon=A1', 'HTTP_USER_AGENT' => 'alice-browser', 'HTTP_X_TASALIO_DEVICE_ID' => 'dev-alice-0001', 'HTTP_X_TASALIO_SESSION_ID' => 'ses-alice-0001', 'user' => 'alice'],
+        ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/checkout?coupon=A1', 'HTTP_USER_AGENT' => 'alice-browser', 'HTTP_BAGGAGE' => 'tasalio.device_id=dev-alice-0001,tasalio.session_id=ses-alice-0001', 'device' => 'dev-alice-0001', 'session' => 'ses-alice-0001', 'user' => 'alice'],
         ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/pricing', 'HTTP_USER_AGENT' => 'bob-browser'],
-        ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/account', 'HTTP_USER_AGENT' => 'carol-browser', 'HTTP_X_TASALIO_DEVICE_ID' => 'dev-carol-0003', 'user' => 'carol'],
+        ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/account', 'HTTP_USER_AGENT' => 'carol-browser', 'HTTP_COOKIE' => 'tsl_did=dev-carol-0003', 'device' => 'dev-carol-0003', 'user' => 'carol'],
         ['REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/docs', 'HTTP_USER_AGENT' => 'dan-browser'],
     ];
 
@@ -94,8 +94,8 @@ final class WorkerModeTest extends TestCase
             self::assertCount(1, $events);
             self::assertSame(['path' => $request['REQUEST_URI']], $events[0]['payload'] ?? null);
             self::assertSame($request['user'] ?? null, $events[0]['user_id'] ?? null);
-            self::assertSame($request['HTTP_X_TASALIO_DEVICE_ID'] ?? null, $events[0]['device_id'] ?? null);
-            self::assertSame($request['HTTP_X_TASALIO_SESSION_ID'] ?? null, $events[0]['session_id'] ?? null);
+            self::assertSame($request['device'] ?? null, $events[0]['device_id'] ?? null);
+            self::assertSame($request['session'] ?? null, $events[0]['session_id'] ?? null);
         }
         self::assertSame(['service' => 'web'], $client->scope()->tags());
     }
@@ -128,14 +128,14 @@ final class WorkerModeTest extends TestCase
         $path = $request['REQUEST_URI'];
         self::assertIsString($path);
         $user = $request['user'] ?? null;
-        $device = $request['HTTP_X_TASALIO_DEVICE_ID'] ?? null;
+        $device = $request['device'] ?? null;
 
         $events = self::records($requests, '/v1/batch', 'batch');
         self::assertCount(1, $events);
         self::assertSame(['path' => $path], $events[0]['payload'] ?? null);
         self::assertSame($user, $events[0]['user_id'] ?? null);
         self::assertSame($device, $events[0]['device_id'] ?? null);
-        self::assertSame($request['HTTP_X_TASALIO_SESSION_ID'] ?? null, $events[0]['session_id'] ?? null);
+        self::assertSame($request['session'] ?? null, $events[0]['session_id'] ?? null);
 
         $errors = self::records($requests, '/v1/errors', 'errors');
         if ($path === '/docs') {

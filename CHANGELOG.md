@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+Implements SDK spec 1.6.0.
+
+### Added
+
+- Events carry the `trace_id` and `span_id` of the unit of work they were tracked in.
+- `Client::traceMeta()`, Blade's `@tasalioMeta` and Twig's `{{ tasalio_meta() }}` print `<meta name="traceparent">` and `<meta name="baggage">` for a page rendered in a request, so the browser SDK continues its trace. Outside a unit of work they print nothing.
+- Symfony: every scoped HttpClient is traced, not only `http_client`. DBAL 3 queries are spans too. Mail is a `mail.send` span when it is sent, not when it is queued.
+- Laravel: `mail.send` and `notification.send` spans, a failed notification failing its span (`integrations.mail`, `integrations.notifications`). A job that fails without throwing, or ran out of attempts, fails its span; one that times out ends and is sent before the worker kills itself.
+
+### Changed
+
+- Outgoing requests keep a `traceparent` the app set; a `baggage` the app set keeps its members and gains the device and session once; no identity sends no `baggage`. `outgoingHeaders()` takes the request's headers as a third argument. Repeated `baggage` and `cookie` headers are joined.
+- Breaking: the `X-Tasalio-Device-Id` and `X-Tasalio-Session-Id` headers are no longer read; `baggage` and the `tsl_did`/`tsl_ses` cookies are. A baggage id that is not usable falls back to the cookie, and a quoted cookie value is unquoted. A `traceparent` with version `ff` or anything after a version `00` header is ignored.
+- `maxErrorsPerMinute` is per error shape, the 50 most recently seen: one noisy error no longer mutes the others.
+- Redaction follows spec 1.6.0: a URL with an empty user or an `@` in its password, and letters-only `Basic` credentials.
+- A `401` or `403` without ingest's JSON body is retried, not a refused key. On `/v1/logs` and `/v1/traces` a `403` holds logs and spans for an hour and then tries again; only a `401` stops them.
+- An unusable id given to `setUser()` or `identify()` clears the user. User ids are at most 255 bytes of valid UTF-8.
+- `captureException()` takes a `timestamp` hint; `captureMessage()` reads `warn` as `warning` and `debug` as `info`.
+- `withHeartbeat()` runs its work as a unit of work, and a run the process ends inside of is checked in as `fail`.
+- Symfony: the signed-in user's id comes from `getId()` only, a `Stringable` (a `Uuid`) included, never `getUserIdentifier()`. `#[AsCronTask]` heartbeats are keyed `service::method`, and a jittered trigger sends its own schedule. `traces_sample_rate` and an unset `enabled` leave the `TASALIO_*` variables in charge. The `deprecation` channel is not sent as logs.
+- Laravel: the `tasalio` log channel takes the default channel's configured level. `integrations.requests: false` still gives each request a fresh scope. The default `ignore_paths` no longer match `/horizontal` and do match `livewire-*/livewire.min.js`. A Livewire update is named by its component only.
+
+### Fixed
+
+- Symfony: a 404, an access denied the security layer turns into a redirect, and a mistyped console command are no longer issues; an error is captured once the app's own exception listeners had their turn. A `HandlerFailedException` from a synchronous bus is reported as the handlers' failures. A route whose path cannot be rebuilt (`.+`, `{_format}`, two equal values) is named by the route.
+- Symfony HttpClient: a timeout chunk no longer throws, and a response whose body is never read still ends its span.
+- Laravel: a job reported by the worker is captured once, through the handler, and never one caught around `dispatch_sync`. A command that throws no longer leaves the job, task or command around it open. `->tasalioMonitor()` exists with `integrations.scheduler` off.
+- Errors, events and logs between two units of work carry nothing from the last one: no user, breadcrumbs, tags or trace. Laravel ends the request after its terminating callbacks and `defer()` work, so what they capture keeps the request's user and trace. A unit nested more than 16 deep no longer gives back the wrong scope when it ends.
+- A forked child's fatal error no longer sends the parent's queue again; a `SIGTERM` during a flush waits for it; an exception handler that rethrows is reported once.
+- SQL literals after a comment holding a quote are masked, `\'` is an escape only on MySQL, and `1e10` is masked.
+- The referer passes the value patterns; an anonymous class is sent without its file path.
+- A heartbeat after a long gap pings once. A `5xx` without `Retry-After` holds the next PHP-FPM request too.
+
 ## 0.5.1
 
 ### Fixed

@@ -15,7 +15,7 @@ final class Version
     public const VERSION = '0.5.1';
 
     /** The version of the Tasalio SDK spec this package implements, sent as `$spec`. */
-    public const SPEC = '1.5.0';
+    public const SPEC = '1.6.0';
 
     public const LIB = 'tasalio-php';
 }

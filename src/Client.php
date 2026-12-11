@@ -69,16 +69,22 @@ final class Client
     private readonly ScopeStore $scopes;
     private Dispatcher $dispatcher;
     private readonly Dedupe $dedupe;
-    private readonly Valve $errorValve;
     private readonly Valve $eventValve;
     private readonly ?Valve $logValve;
-    private readonly KeyedValve $typeValve;
+    /** One valve per error shape (section 7.4): a storm of one error never mutes another. */
+    private readonly KeyedValve $errorValve;
     private readonly Redactor $redactor;
     private readonly Normalizer $normalizer;
     private readonly ExceptionBuilder $exceptions;
     private readonly LogRecord $logRecords;
     /** @var \WeakMap<\Throwable, true> one failure seen by two handlers is reported once */
     private \WeakMap $reported;
+
+    /** @var array<string, string> withHeartbeat() runs not yet ended: run id => handle */
+    private array $openRuns = [];
+
+    /** @var \WeakMap<\Throwable, true> failures a framework adapter decides on itself: logging one never captures it */
+    private \WeakMap $seen;
     /** @var array<string, mixed> */
     private readonly array $context;
     private readonly string $resource;
@@ -128,6 +134,7 @@ final class Client
         $this->logger = $logger;
         $this->o = $o;
         $this->reported = new \WeakMap();
+        $this->seen = new \WeakMap();
 
         $this->redactor = $redactor = new Redactor($this->o->redactedKeys, $this->o->redactValues);
         $this->normalizer = new Normalizer($redactor);
@@ -144,9 +151,8 @@ final class Client
         $this->scopes = new ScopeStore($this->root);
 
         $this->dedupe = new Dedupe();
-        $this->errorValve = new Valve($this->o->maxErrorsPerMinute);
         $this->eventValve = new Valve($this->o->maxEventsPerMinute);
-        $this->typeValve = new KeyedValve(max(1, intdiv($this->o->maxErrorsPerMinute, 2)));
+        $this->errorValve = new KeyedValve($this->o->maxErrorsPerMinute);
         $rate = $this->o->maxLogsPerSecond;
         $this->logValve = $rate > 0 ? new Valve($rate * 60, burst: $rate * 10) : null;
         $this->dispatcher = $this->newDispatcher();
@@ -244,7 +250,8 @@ final class Client
                 'payload' => $this->capProperties($name, $payload, $context),
                 'context' => $context,
             ];
-            $event += array_filter(['user_id' => $userId, 'device_id' => $deviceId, 'session_id' => $sessionId], static fn (?string $v): bool => $v !== null);
+            $trace = $this->traceIds($scope);
+            $event += array_filter(['user_id' => $userId, 'device_id' => $deviceId, 'session_id' => $sessionId, 'trace_id' => $trace['trace_id'], 'span_id' => $trace['span_id']], static fn (?string $v): bool => $v !== null);
 
             $hooked = $this->hooked($this->o->beforeTrack, $event);
             if ($hooked['value'] === null) {
@@ -282,6 +289,7 @@ final class Client
             }
             $id = Ids::validUserId($userId);
             if ($id === null) {
+                $this->scopes->current()->setUserId(null);
                 $this->drop('invalid', 'identify');
                 $this->logger->warn('identify('.Input::describe($userId).') was ignored: not a usable user id');
 
@@ -365,6 +373,7 @@ final class Client
             $map = Input::map($user);
             $id = Input::text($map === null ? $user : ($map['id'] ?? null));
             if ($id === null) {
+                $this->scopes->current()->setUserId(null);
                 $this->logger->warn('setUser() needs an id, ["id" => …] or null');
 
                 return;
@@ -405,8 +414,8 @@ final class Client
     // Errors ----------------------------------------------------------------------------------------
 
     /**
-     * @param \Throwable                                                                                                                                                                    $error
-     * @param array{level?: string, tags?: array<string, string>, context?: array<string, mixed>, fingerprint?: list<string>, handled?: bool, userId?: string|int|null, mechanism?: string} $hint
+     * @param \Throwable                                                                                                                                                                                                                                            $error
+     * @param array{level?: string, tags?: array<string, string>, context?: array<string, mixed>, fingerprint?: list<string>, handled?: bool, userId?: string|int|null, mechanism?: string, eventId?: string, timestamp?: string|int|float|\DateTimeInterface|null} $hint
      *
      * @return string the event id, or '' when nothing was captured
      */
@@ -431,15 +440,30 @@ final class Client
 
                 return '';
             }
-            $this->reported[$error] = true;
-            $own = method_exists($error, 'context') ? $error->context() : null;
+            try {
+                $own = \is_callable([$error, 'context']) ? $error->context() : null;
+            } catch (\Throwable) {
+                $own = null;
+            }
             if (\is_array($own) && $own !== []) {
                 $hint['context'] = array_replace($own, \is_array($hint['context'] ?? null) ? $hint['context'] : []);
             }
             $mechanism = \is_string($hint['mechanism'] ?? null) && \in_array($hint['mechanism'], Limits::MECHANISMS, true) ? $hint['mechanism'] : 'manual';
+            $exceptions = $this->exceptions->fromThrowable($error);
+            $this->reported[$error] = true;
 
-            return $this->emit($this->exceptions->fromThrowable($error), false, $mechanism, ($hint['handled'] ?? true) !== false, $hint, \is_string($hint['level'] ?? null) ? $hint['level'] : 'error');
+            return $this->emit($exceptions, false, $mechanism, ($hint['handled'] ?? true) !== false, $hint, \is_string($hint['level'] ?? null) ? $hint['level'] : 'error');
         }, '');
+    }
+
+    /**
+     * A failure a framework adapter captures itself, or decides not to: a log line about it is only a log line.
+     *
+     * @internal
+     */
+    public function markSeen(\Throwable $error): void
+    {
+        $this->seen[$error] = true;
     }
 
     /**
@@ -642,29 +666,50 @@ final class Client
     }
 
     /**
-     * The headers an outgoing request to $url carries: `traceparent` and `baggage` with the device
-     * and session, when the URL is one of `tracePropagationTargets`, and nothing otherwise.
+     * The headers to set on an outgoing request to $url, when the URL is one of
+     * `tracePropagationTargets`: `traceparent` unless the request has one, and `baggage` with the
+     * device and session added once to the members the request already has.
      *
      * @param string    $url
-     * @param Span|null $span the client span of that request, when there is one
+     * @param Span|null $span    the client span of that request, when there is one
+     * @param mixed     $headers the headers the request already has, in any shape `scopeFromRequest()` takes
      *
      * @return array<string, string>
      */
-    public function outgoingHeaders(mixed $url, ?Span $span = null): array
+    public function outgoingHeaders(mixed $url, ?Span $span = null, mixed $headers = []): array
     {
-        return $this->guarded(function () use ($url, $span): array {
+        return $this->guarded(function () use ($url, $span, $headers): array {
             if (!Propagation::isTarget(Input::text($url) ?? '', $this->o->tracePropagationTargets)) {
                 return [];
             }
             $scope = $this->scopes->current();
-            $headers = ['traceparent' => $span?->traceparent() ?? $this->traceparent($scope)];
-            $baggage = array_filter(['tasalio.device_id' => $scope->deviceId(), 'tasalio.session_id' => $scope->sessionId()], static fn (?string $v): bool => $v !== null);
-            if ($baggage !== []) {
-                $headers['baggage'] = implode(',', array_map(static fn (string $k, string $v): string => $k.'='.rawurlencode($v), array_keys($baggage), $baggage));
+            $given = Propagation::headers($headers);
+            $out = isset($given['traceparent']) ? [] : ['traceparent' => $span?->traceparent() ?? $this->traceparent($scope)];
+            $baggage = $this->baggage($scope, $given['baggage'] ?? '');
+            if ($baggage !== null) {
+                $out['baggage'] = $baggage;
             }
 
-            return $headers;
+            return $out;
         }, []);
+    }
+
+    /**
+     * `<meta name="traceparent">` and `<meta name="baggage">` for a page rendered in this unit of
+     * work, so the browser SDK continues its trace and adopts its device and session. Empty outside one.
+     */
+    public function traceMeta(): string
+    {
+        return $this->guarded(function (): string {
+            $scope = $this->scopes->current();
+            $root = $scope->root();
+            if ($root === null || $root->isEnded()) {
+                return '';
+            }
+            $meta = array_filter(['traceparent' => $this->traceparent($scope), 'baggage' => $this->baggage($scope, '')], static fn (?string $v): bool => $v !== null);
+
+            return implode("\n", array_map(static fn (string $name, string $content): string => '<meta name="'.$name.'" content="'.htmlspecialchars($content, \ENT_QUOTES | \ENT_SUBSTITUTE | \ENT_HTML5).'">', array_keys($meta), $meta));
+        }, '');
     }
 
     // Units of work ---------------------------------------------------------------------------------
@@ -675,7 +720,7 @@ final class Client
      * `$_SERVER`, `getallheaders()`, a PSR-7 request or its `getHeaders()`, or `['headers' => …]`.
      * Ids are validated, and are correlation, never authentication.
      *
-     * @param array<string, mixed>|object|null $request
+     * @param array<array-key, mixed>|object|null $request
      */
     public function scopeFromRequest(mixed $request = null): Scope
     {
@@ -689,10 +734,8 @@ final class Client
             }
             $baggage = Propagation::baggage($headers['baggage'] ?? null);
             $cookies = Propagation::cookies($headers['cookie'] ?? null);
-            $device = $baggage['tasalio.device_id'] ?? $headers['x-tasalio-device-id'] ?? $cookies['tsl_did'] ?? null;
-            $session = $baggage['tasalio.session_id'] ?? $headers['x-tasalio-session-id'] ?? (isset($cookies['tsl_ses']) ? explode('.', $cookies['tsl_ses'], 2)[0] : null);
-            $scope->setDeviceId($device);
-            $scope->setSessionId($session);
+            $scope->setDeviceId(self::firstId($baggage['tasalio.device_id'] ?? null, $cookies['tsl_did'] ?? null));
+            $scope->setSessionId(self::firstId($baggage['tasalio.session_id'] ?? null, isset($cookies['tsl_ses']) ? explode('.', $cookies['tsl_ses'], 2)[0] : null));
 
             return $scope;
         }, $this->root);
@@ -880,7 +923,7 @@ final class Client
             $options = Input::map($options) ?? [];
             $runId = Input::text($options['runId'] ?? null);
             $runId = $runId !== null && preg_match('/^[A-Za-z0-9-]{1,36}$/', $runId) === 1 ? $runId : null;
-            $output = Input::text($options['output'] ?? $options['body'] ?? null) ?? '';
+            $output = Input::text($options['output'] ?? null) ?? '';
             // The tail is kept, where the line that failed is. Redacted with room to spare, then cut on a character.
             $wide = Heartbeats::MAX_OUTPUT_BYTES + Redactor::SLACK_BYTES;
             $output = $output === '' ? '' : Bytes::tail($this->normalizer->string(Bytes::tail($output, $wide), $wide), Heartbeats::MAX_OUTPUT_BYTES);
@@ -967,15 +1010,22 @@ final class Client
         $started = hrtime(true);
         $elapsed = static fn (): float => (hrtime(true) - $started) / 1e6;
         $monitor = Input::map(\is_array($options) ? ($options['monitor'] ?? null) : null);
+        $id = Input::text($handle) ?? '';
+        // A token is a credential and never a span name or a tag.
+        $named = preg_match('/^[0-9a-f]{32}$/', $id) !== 1;
         $this->checkIn($handle, 'start', ['runId' => $run] + ($monitor === null ? [] : ['monitor' => $monitor]));
+        $this->openRuns[$run] = $id;
+        $unit = $this->startUnit($named ? $id : 'heartbeat', ['kind' => Span::INTERNAL]);
         try {
             $result = $work();
         } catch (\Throwable $error) {
-            $id = Input::text($handle) ?? '';
-            // A token is a credential and never a tag.
-            $eventId = $this->captureException($error, ['tags' => (preg_match('/^[0-9a-f]{32}$/', $id) === 1 ? [] : ['heartbeat.handle' => $id]) + ['heartbeat.run_id' => $run]]);
-            $this->checkIn($handle, 'fail', ['runId' => $run, 'durationMs' => $elapsed(), 'output' => explode("\0", $error::class, 2)[0].': '.$error->getMessage(), 'eventId' => $eventId ?: null]);
+            $eventId = $this->captureException($error, ['tags' => ($named ? ['heartbeat.handle' => $id] : []) + ['heartbeat.run_id' => $run]]);
+            $unit->setError($error->getMessage());
+            $this->checkIn($handle, 'fail', ['runId' => $run, 'durationMs' => $elapsed(), 'output' => ExceptionBuilder::type($error).': '.$error->getMessage(), 'eventId' => $eventId ?: null]);
             throw $error;
+        } finally {
+            unset($this->openRuns[$run]);
+            $unit->end();
         }
         $this->checkIn($handle, 'ok', ['runId' => $run, 'durationMs' => $elapsed()]);
 
@@ -1234,10 +1284,13 @@ final class Client
         if ($this->inHook || $this->logger->isEmitting() || $this->dispatcher->isSending()) {
             return false;
         }
-        $this->beat();
-        $records = $this->dispatcher->flush($deadline, $lift);
 
-        return $this->pings->flush($deadline) && $records;
+        return Shutdown::sending(function () use ($deadline, $lift): bool {
+            $this->beat();
+            $records = $this->dispatcher->flush($deadline, $lift);
+
+            return $this->pings->flush($deadline) && $records;
+        });
     }
 
     /**
@@ -1282,6 +1335,7 @@ final class Client
     private function handle(string $kind, array $details): void
     {
         $this->guarded(function () use ($kind, $details): void {
+            $this->forked();
             if ($this->closed || $this->o->inert !== null || $this->dispatcher->isStopped()) {
                 return;
             }
@@ -1352,7 +1406,7 @@ final class Client
 
         $exception = $attributes['exception'] ?? null;
         // A logged wrapper around a failure already reported (Messenger's HandlerFailedException) is that failure again.
-        if ($exception instanceof \Throwable && LogRecord::SEVERITY[$severity] >= LogRecord::SEVERITY['error'] && !isset($this->reported[$exception->getPrevious() ?? $exception])) {
+        if ($exception instanceof \Throwable && LogRecord::SEVERITY[$severity] >= LogRecord::SEVERITY['error'] && !isset($this->reported[$exception->getPrevious() ?? $exception]) && !isset($this->seen[$exception])) {
             $this->captureException($exception, ['mechanism' => 'logger']);
         }
         if (!$this->o->logs || !$this->o->secretKey || $this->dispatcher->otlpStopped() || $this->o->logLevel === null || LogRecord::SEVERITY[$severity] < $this->o->logLevel) {
@@ -1435,6 +1489,11 @@ final class Client
             return;
         }
         $this->forked();
+        // A withHeartbeat() run the process ended inside of: its work never finished.
+        foreach ($this->openRuns as $run => $handle) {
+            $this->checkIn($handle, 'fail', ['runId' => $run, 'output' => "the process ended during the run ({$when})"]);
+        }
+        $this->openRuns = [];
         $this->send($this->deadline());
         $left = $this->dispatcher->pending() + $this->pings->count();
         if ($left > 0) {
@@ -1483,9 +1542,9 @@ final class Client
 
             return '';
         }
-        if (!$this->errorValve->take() || !$this->typeValve->take($first['type'])) {
+        if (!$this->errorValve->take(ExceptionBuilder::key($exceptions))) {
             $this->drop('ratelimit', 'error');
-            $this->logger->warn("more than {$this->o->maxErrorsPerMinute} errors in a minute; dropping until the valve refills");
+            $this->logger->warn("more than {$this->o->maxErrorsPerMinute} of one error in a minute; dropping it until the valve refills", ['message' => $message]);
 
             return '';
         }
@@ -1495,6 +1554,10 @@ final class Client
             return '';
         }
 
+        $timestamp = $this->timestampFor($hint['timestamp'] ?? null, $message, 'error');
+        if ($timestamp === null) {
+            return '';
+        }
         $id = $this->eventId($hint) ?? Ids::hexId();
         $trace = $this->traceIds($scope);
         $context = array_replace($this->context, $scope->context(), \is_array($hint['context'] ?? null) ? $hint['context'] : []);
@@ -1503,8 +1566,12 @@ final class Client
         }
         $event = [
             'event_id' => $id,
-            'timestamp' => Clock::iso(),
-            'level' => \in_array($level, Limits::LEVELS, true) ? $level : 'error',
+            'timestamp' => $timestamp,
+            'level' => match ($level) {
+                'warn' => 'warning',
+                'debug', 'trace' => 'info',
+                default => \in_array($level, Limits::LEVELS, true) ? $level : 'error',
+            },
             'exceptions' => $exceptions,
             'mechanism' => ['type' => $mechanism, 'handled' => $handled, 'synthetic' => $synthetic],
             'environment' => $this->o->environment,
@@ -1593,6 +1660,30 @@ final class Client
         }
 
         return $id;
+    }
+
+    /** $given with the device and session added as members it lacks, or null when there is nothing to add. */
+    private function baggage(Scope $scope, string $given): ?string
+    {
+        $ours = array_diff_key(array_filter(['tasalio.device_id' => $scope->deviceId(), 'tasalio.session_id' => $scope->sessionId()], static fn (?string $v): bool => $v !== null), Propagation::baggage($given));
+        if ($ours === []) {
+            return null;
+        }
+
+        return implode(',', [...array_filter([trim($given)], static fn (string $v): bool => $v !== ''), ...array_map(static fn (string $k, string $v): string => $k.'='.rawurlencode($v), array_keys($ours), $ours)]);
+    }
+
+    /** The first usable id, else the first one given, which the scope then refuses with a warning. */
+    private static function firstId(?string ...$given): ?string
+    {
+        $given = array_values(array_filter($given, static fn (?string $id): bool => $id !== null));
+        foreach ($given as $id) {
+            if (Ids::pickId($id) !== null) {
+                return $id;
+            }
+        }
+
+        return $given[0] ?? null;
     }
 
     /**
@@ -1785,7 +1876,7 @@ final class Client
         return $map ?? [];
     }
 
-    private function timestampFor(mixed $value, string $name): ?string
+    private function timestampFor(mixed $value, string $name, string $category = 'event'): ?string
     {
         $now = microtime(true);
         if ($value === null) {
@@ -1804,7 +1895,7 @@ final class Client
         }
         if ($at < $now - Limits::TIMESTAMP_PAST_SECONDS || $at > $now + Limits::TIMESTAMP_FUTURE_SECONDS) {
             $this->logger->warn("\"{$name}\" was dropped: its timestamp is outside the window the server accepts (7 days back, 1 hour ahead)");
-            $this->drop('invalid', 'event');
+            $this->drop('invalid', $category);
 
             return null;
         }

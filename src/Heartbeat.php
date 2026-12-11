@@ -45,7 +45,8 @@ final class Heartbeat
         if ($this->stopped || $now < $this->dueAt) {
             return false;
         }
-        $this->dueAt = max($this->dueAt + $this->intervalSeconds, $now);
+        // After a gap the next ping is an interval away, not due at once to catch up.
+        $this->dueAt = max($this->dueAt, $now) + $this->intervalSeconds;
         $alive = !$this->ticks || $this->ticked;
         $this->ticked = false;
 
