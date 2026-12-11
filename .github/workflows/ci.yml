@@ -23,8 +23,8 @@ jobs:
           - { os: ubuntu-latest, php: '8.2', deps: lowest }
           # Symfony 6.4 and Monolog 2.9 are older than any Laravel this package supports, so without it.
           - { os: ubuntu-latest, php: '8.2', deps: highest, symfony: '6.4.*' }
-          # DBAL 3 installs beside Symfony 7.4 at most, so beside Laravel 12; its middleware is analysed only here.
-          - { os: ubuntu-latest, php: '8.2', deps: highest, dbal: '^3.9' }
+          # Joins PHP 8.3's highest job (Laravel 12, Symfony 7.4), the newest DBAL 3 installs beside; its middleware is analysed only here.
+          - { os: ubuntu-latest, php: '8.3', deps: highest, dbal: '^3.9' }
           # PHP on Windows: no CA bundle, no pcntl, no POSIX signals.
           - { os: windows-latest, php: '8.2', deps: highest }
           - { os: windows-latest, php: '8.5', deps: highest }
