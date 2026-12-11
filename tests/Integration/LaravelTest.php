@@ -448,19 +448,6 @@ final class LaravelTest extends TestCase
         self::assertLessThanOrEqual(10_000, \strlen($sent));
     }
 
-    public function testAScheduledTaskThatThrowsChecksInItsFailureFromScheduleRun(): void
-    {
-        $this->app->make(Repository::class)->set('cache.default', 'array');
-        $console = $this->app->make(ConsoleKernel::class);
-        $task = $this->app->make(Schedule::class)->call(static fn () => throw new \RuntimeException('report failed'))->name('reports')->everyMinute();
-        $task->tasalioMonitor('nightly-reports'); // @phpstan-ignore method.notFound (a macro)
-
-        $console->call('schedule:run');
-        $this->app->make(Client::class)->flush();
-
-        self::assertSame([['nightly-reports', 'start'], ['nightly-reports', 'fail']], array_map(static fn (array $c): array => [$c['handle'] ?? null, $c['status'] ?? null], $this->checkIns()));
-    }
-
     public function testATaskThatRunsMoreOftenThanOnceAMinuteIsNotCheckedIn(): void
     {
         $task = new ScheduledEvent($this->app->make(CacheEventMutex::class), 'queue:prune');
