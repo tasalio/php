@@ -261,7 +261,7 @@ final class LogRecord
     {
         return [
             'exception.type' => ExceptionBuilder::type($error),
-            'exception.message' => Bytes::truncate($error->getMessage(), self::MAX_VALUE_BYTES + Redactor::SLACK_BYTES),
+            'exception.message' => Bytes::truncate(ExceptionBuilder::message($error), self::MAX_VALUE_BYTES + Redactor::SLACK_BYTES),
             'exception.stacktrace' => self::stacktrace($error),
         ];
     }
@@ -271,7 +271,7 @@ final class LogRecord
     {
         $text = '';
         for ($i = 0, $current = $error; $current !== null && $i < self::MAX_CAUSES; $current = $current->getPrevious(), ++$i) {
-            $text .= ($i > 0 ? "\nCaused by: " : '').ExceptionBuilder::type($current).': '.Bytes::truncate($current->getMessage(), self::MAX_VALUE_BYTES).' in '.$current->getFile().':'.$current->getLine();
+            $text .= ($i > 0 ? "\nCaused by: " : '').ExceptionBuilder::type($current).': '.Bytes::truncate(ExceptionBuilder::message($current), self::MAX_VALUE_BYTES).' in '.$current->getFile().':'.$current->getLine();
             foreach ($current->getTrace() as $n => $call) {
                 if (\strlen($text) > self::MAX_LONG_VALUE_BYTES) {
                     break 2;

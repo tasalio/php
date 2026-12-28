@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tasalio\Internal;
 
+use Illuminate\Database\QueryException;
+
 /**
  * A Throwable, or a PHP error, as the wire's exception chain.
  *
@@ -58,7 +60,7 @@ final class ExceptionBuilder
             $seen->offsetSet($current, null);
             $exception = [
                 'type' => Bytes::truncate(self::type($current), Limits::MAX_TYPE_BYTES),
-                'value' => self::wide($current->getMessage(), Limits::MAX_MESSAGE_BYTES),
+                'value' => self::wide(self::message($current), Limits::MAX_MESSAGE_BYTES),
                 'stack' => $this->stack($current->getTrace(), $current->getFile(), $current->getLine()),
             ];
             if ($this->includeRawStack) {
@@ -69,6 +71,15 @@ final class ExceptionBuilder
         }
 
         return $chain;
+    }
+
+    /** The error's message. Laravel writes a failed query's bound values into it: here they are `?`, as in a query's span. */
+    public static function message(\Throwable $error): string
+    {
+        $message = $error->getMessage();
+        $at = $error instanceof QueryException ? strpos($message, 'SQL: ') : false;
+
+        return $at === false ? $message : substr($message, 0, $at).'SQL: '.Sql::mask($error->getSql(), $error->getConnectionName()).')';
     }
 
     /**

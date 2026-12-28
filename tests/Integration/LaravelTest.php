@@ -19,6 +19,7 @@ use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Contracts\Queue\Job;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Bootstrap\HandleExceptions;
 use Illuminate\Foundation\Bootstrap\RegisterProviders;
@@ -173,6 +174,25 @@ final class LaravelTest extends TestCase
 
         self::assertSame(['gave up', 'timed out'], array_map(static fn (array $s): mixed => Wire::get($s, 'status', 'message'), $this->transport->spans()));
         self::assertSame([], $this->transport->records('/v1/errors', 'errors'));
+    }
+
+    public function testAFailedQuerysValuesStayInTheAppWhereverItsMessageIsSent(): void
+    {
+        $error = new QueryException('mysql', "select * from users where email = ? and token = ? and plan = 'gold'", ['dana@okafor.example', 'letmein'], new \RuntimeException('no such table'));
+
+        $client = $this->app->make(Client::class);
+        $client->captureException(new \RuntimeException('Checkout failed', 0, $error));
+        $client->log('error', $error->getMessage(), ['exception' => $error, 'cause' => $error]);
+        try {
+            $client->startSpan('checkout', static fn () => throw $error);
+        } catch (QueryException) {
+        }
+        $client->flush();
+
+        $sent = implode("\n", array_map(static fn (array $request): string => json_encode($request['body'], \JSON_THROW_ON_ERROR), $this->transport->requests));
+        self::assertStringContainsString('no such table (Connection: mysql, SQL: select * from users where email = ? and token = ? and plan = ?)', $sent);
+        self::assertStringNotContainsString('dana@okafor.example', $sent);
+        self::assertStringNotContainsString('letmein', $sent);
     }
 
     public function testMailAndNotificationsAreSpansWithoutAddresses(): void
