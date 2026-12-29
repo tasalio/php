@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.2
+
+### Fixed
+
+- Laravel: a failed query's bound values are no longer sent. Laravel writes them into the `QueryException` message, which went out with the error, its log line, its spans and a heartbeat's output; the message now carries the query with `?` for every value, as its span does.
+
 ## 0.6.1
 
 ### Fixed

@@ -620,7 +620,7 @@ final class Client
         try {
             return $work($span);
         } catch (\Throwable $error) {
-            $span->setError($error->getMessage());
+            $span->setError(ExceptionBuilder::message($error));
             throw $error;
         } finally {
             $scope->setSpanId($previous);
@@ -1020,8 +1020,8 @@ final class Client
             $result = $work();
         } catch (\Throwable $error) {
             $eventId = $this->captureException($error, ['tags' => ($named ? ['heartbeat.handle' => $id] : []) + ['heartbeat.run_id' => $run]]);
-            $unit->setError($error->getMessage());
-            $this->checkIn($handle, 'fail', ['runId' => $run, 'durationMs' => $elapsed(), 'output' => ExceptionBuilder::type($error).': '.$error->getMessage(), 'eventId' => $eventId ?: null]);
+            $unit->setError(ExceptionBuilder::message($error));
+            $this->checkIn($handle, 'fail', ['runId' => $run, 'durationMs' => $elapsed(), 'output' => ExceptionBuilder::type($error).': '.ExceptionBuilder::message($error), 'eventId' => $eventId ?: null]);
             throw $error;
         } finally {
             unset($this->openRuns[$run]);
@@ -1385,7 +1385,7 @@ final class Client
         // A map as the message is its attributes, and an error is its type and message: never a language's own rendering of either.
         if ($message instanceof \Throwable) {
             $attributes += ['exception' => $message];
-            $text = explode("\0", $message::class, 2)[0].': '.$message->getMessage();
+            $text = explode("\0", $message::class, 2)[0].': '.ExceptionBuilder::message($message);
         } elseif (\is_array($message)) {
             $attributes += Input::map($message) ?? [];
             $text = $this->logRecords->json($message);
@@ -1405,6 +1405,10 @@ final class Client
         $options = $this->arrayArgument('log', 'options', $options);
 
         $exception = $attributes['exception'] ?? null;
+        // Laravel logs an exception under its own message.
+        if ($exception instanceof \Throwable && $text === $exception->getMessage()) {
+            $text = ExceptionBuilder::message($exception);
+        }
         // A logged wrapper around a failure already reported (Messenger's HandlerFailedException) is that failure again.
         if ($exception instanceof \Throwable && LogRecord::SEVERITY[$severity] >= LogRecord::SEVERITY['error'] && !isset($this->reported[$exception->getPrevious() ?? $exception]) && !isset($this->seen[$exception])) {
             $this->captureException($exception, ['mechanism' => 'logger']);

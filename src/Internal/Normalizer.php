@@ -131,7 +131,7 @@ final class Normalizer
             return $value->name;
         }
         if ($value instanceof \Throwable) {
-            return ['name' => $value::class, 'message' => $this->text($key, $value->getMessage(), null)];
+            return ['name' => $value::class, 'message' => $this->text($key, ExceptionBuilder::message($value), null)];
         }
         if ($value::class !== \stdClass::class) {
             return get_debug_type($value);
